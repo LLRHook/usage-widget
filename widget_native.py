@@ -1,8 +1,10 @@
 """
 Native Tk-based dashboard for AI Usage.
 
-Uses customtkinter for a modern dark Win11-ish look. Reads data via the same
-widget.py --json pipeline as the tray.
+Uses customtkinter for a modern dark Win11-ish look. Reads data in-process via
+widget.UsageCollector (avoiding per-minute subprocess spawns) and performs
+non-blocking background refreshes with section-level diff rendering so idle
+refreshes do not freeze the window or churn Tk widgets.
 
 Usage:
     python widget_native.py
@@ -11,17 +13,18 @@ Usage:
 
 from __future__ import annotations
 
-import json
 import os
-import subprocess
 import sys
 import time
 import threading
 import tkinter as tk
 from pathlib import Path
-from datetime import datetime
+from datetime import datetime, timedelta
+from typing import Callable
 
 import customtkinter as ctk
+
+import widget
 
 HERE      = Path(__file__).resolve().parent
 WIDGET_PY = HERE / "widget.py"
@@ -44,6 +47,9 @@ MUTED_2   = "#6a6e7a"
 
 ctk.set_appearance_mode("dark")
 ctk.set_default_color_theme("blue")
+
+_collector_lock = threading.Lock()
+_default_collector: widget.UsageCollector | None = None
 
 
 def set_windows_app_id() -> None:
@@ -99,18 +105,154 @@ def fmt_resets_in(unix_sec) -> str:
     return f"resets in {m//60//24}d"
 
 
-def query() -> dict:
-    """Run widget.py --json and parse the result."""
-    py = find_python("python.exe")
+def _get_default_collector() -> widget.UsageCollector:
+    global _default_collector
+    with _collector_lock:
+        if _default_collector is None:
+            _default_collector = widget.UsageCollector(cache_path=widget.DEFAULT_CACHE_PATH)
+        return _default_collector
+
+
+def query(collector: widget.UsageCollector | None = None) -> dict:
+    """Collect usage data in-process via UsageCollector (incremental & cached)."""
+    col = collector if collector is not None else _get_default_collector()
     try:
-        raw = subprocess.check_output(
-            [str(py), str(WIDGET_PY), "--json"],
-            stderr=subprocess.DEVNULL, encoding="utf-8", timeout=30,
-            creationflags=NO_WINDOW,
-        )
-        return json.loads(raw)
+        return col.collect()
     except Exception as e:
         return {"_error": str(e)}
+
+
+# ----------------------------------------------------------------------
+# Headless-testable responsiveness helpers
+# ----------------------------------------------------------------------
+
+class RefreshCoordinator:
+    """Runs data refreshes off the UI thread, queues one follow-up refresh
+    if triggered while in flight, recovers after stuck fetches past
+    `stale_timeout`, and suppresses callbacks once the window closes."""
+
+    def __init__(
+        self,
+        fetch_fn: Callable[[], dict],
+        on_result: Callable[[dict], None],
+        schedule_ui: Callable[[Callable[[], None]], None],
+        stale_timeout: float = 30.0,
+        clock: Callable[[], float] | None = None,
+    ) -> None:
+        import time as _time
+
+        self._fetch_fn = fetch_fn
+        self._on_result = on_result
+        self._schedule_ui = schedule_ui
+        self._stale_timeout = float(stale_timeout)
+        self._clock = clock if clock is not None else _time.monotonic
+        self._lock = threading.Lock()
+        self._in_flight = False
+        self._pending = False
+        self._closed = False
+        self._generation = 0
+        self._min_valid_gen = 0
+        self._started_at = 0.0
+
+    def request_refresh(self) -> bool:
+        now = self._clock()
+        with self._lock:
+            if self._closed:
+                return False
+            if self._in_flight:
+                if (now - self._started_at) < self._stale_timeout:
+                    # Coalesce bursts into one follow-up refresh rather than dropping it.
+                    self._pending = True
+                    return False
+                # Previous worker exceeded stale_timeout; supersede its generation.
+                self._min_valid_gen = self._generation + 1
+            self._in_flight = True
+            self._pending = False
+            self._generation += 1
+            gen = self._generation
+            self._started_at = now
+
+        threading.Thread(
+            target=self._worker,
+            args=(gen,),
+            daemon=True,
+            name="dashboard-refresh",
+        ).start()
+        return True
+
+    def _worker(self, gen: int) -> None:
+        try:
+            data = self._fetch_fn()
+        except Exception as e:
+            data = {"_error": str(e)}
+
+        def deliver() -> None:
+            with self._lock:
+                if self._closed or gen < self._min_valid_gen:
+                    return
+            self._on_result(data)
+
+        launch_followup = False
+        next_gen = 0
+        with self._lock:
+            if gen < self._min_valid_gen:
+                return
+            closed = self._closed
+            if not closed and self._pending:
+                self._pending = False
+                self._generation += 1
+                next_gen = self._generation
+                self._started_at = self._clock()
+                launch_followup = True
+            else:
+                self._in_flight = False
+
+        if not closed:
+            try:
+                self._schedule_ui(deliver)
+            except Exception:
+                pass
+
+        if launch_followup:
+            threading.Thread(
+                target=self._worker,
+                args=(next_gen,),
+                daemon=True,
+                name="dashboard-refresh",
+            ).start()
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            self._pending = False
+
+
+class RenderDiffTracker:
+    """Tracks section render keys so idle polls skip tearing down and
+    recreating unchanged Tk/CTk widget subtrees.
+
+    Callers should check `needs_render(section, key)` and call
+    `mark_rendered(section, key)` only after drawing succeeds so a transient
+    render error never leaves a section stuck blank.
+    """
+
+    def __init__(self) -> None:
+        self._last: dict[str, object] = {}
+
+    def needs_render(self, section: str, key: object) -> bool:
+        return not (section in self._last and self._last[section] == key)
+
+    def mark_rendered(self, section: str, key: object) -> None:
+        self._last[section] = key
+
+    def invalidate(self, section: str) -> None:
+        self._last.pop(section, None)
+
+    def changed(self, section: str, key: object) -> bool:
+        if not self.needs_render(section, key):
+            return False
+        self._last[section] = key
+        return True
 
 
 # ----------------------------------------------------------------------
@@ -122,6 +264,7 @@ class Gauge(ctk.CTkFrame):
     def __init__(self, master, name: str, accent: str):
         super().__init__(master, fg_color=BG_PANEL, corner_radius=14)
         self._accent = accent
+        self._last_key: tuple | None = None
 
         # Top accent strip
         self._strip = ctk.CTkFrame(self, fg_color=accent, height=2, corner_radius=0)
@@ -152,23 +295,31 @@ class Gauge(ctk.CTkFrame):
         self._reset.pack(fill="x", pady=(4, 0))
 
     def set_value(self, used_pct: float | None, reset_unix=None):
+        reset_txt = fmt_resets_in(reset_unix) if used_pct is not None else ""
+        key = (None if used_pct is None else round(float(used_pct), 2), reset_txt)
+        if self._last_key == key:
+            return
+
         if used_pct is None:
             self._pct.configure(text="—")
             self._used.configure(text="—")
             self._bar.set(0)
             self._reset.configure(text="")
+            self._last_key = key
             return
         left = max(0.0, 100 - used_pct)
         self._pct.configure(text=f"{left:.0f}%")
         self._used.configure(text=f"{used_pct:.0f}% used")
         self._bar.set(left / 100)
-        self._reset.configure(text=fmt_resets_in(reset_unix))
+        self._reset.configure(text=reset_txt)
+        self._last_key = key
 
 
 class StatCard(ctk.CTkFrame):
     """Single stat: big number on top, label, optional detail line."""
     def __init__(self, master, label: str, accent: str = BG_PANEL2):
         super().__init__(master, fg_color=accent, corner_radius=14)
+        self._last_key: tuple[str, str] | None = None
         pad = ctk.CTkFrame(self, fg_color="transparent")
         pad.pack(fill="both", expand=True, padx=14, pady=12)
         self._n = ctk.CTkLabel(pad, text="—", font=("Segoe UI Semibold", 22), text_color=TEXT, anchor="w")
@@ -179,8 +330,12 @@ class StatCard(ctk.CTkFrame):
         self._d.pack(fill="x", pady=(2, 0))
 
     def set(self, big: str, detail: str = ""):
+        key = (big, detail)
+        if self._last_key == key:
+            return
         self._n.configure(text=big)
         self._d.configure(text=detail)
+        self._last_key = key
 
 
 class BarList(ctk.CTkFrame):
@@ -193,12 +348,17 @@ class BarList(ctk.CTkFrame):
         self._body = ctk.CTkFrame(self, fg_color="transparent")
         self._body.pack(fill="both", expand=True, padx=14, pady=(0, 12))
         self._color = color
+        self._last_rows: list | None = None
 
     def set_rows(self, rows: list):
+        if self._last_rows == rows:
+            return
+        snapshot = [dict(r) for r in rows]
         for child in self._body.winfo_children():
             child.destroy()
         if not rows:
             ctk.CTkLabel(self._body, text="(no data)", text_color=MUTED).pack(anchor="w")
+            self._last_rows = snapshot
             return
         max_w = max((r["weight"] for r in rows), default=1) or 1
         for r in rows:
@@ -214,19 +374,30 @@ class BarList(ctk.CTkFrame):
             val = ctk.CTkLabel(line, text=r["label"], font=("Segoe UI", 11),
                                text_color=MUTED, anchor="e", width=70)
             val.pack(side="right")
+        self._last_rows = snapshot
 
 
 class Heatmap(tk.Canvas):
     """7d x 24h grid drawn on a tk.Canvas (customtkinter has no canvas wrapper)."""
     def __init__(self, master, height=140):
         super().__init__(master, bg=BG_PANEL, height=height, highlightthickness=0, bd=0)
+        self._last_grid: list[list[int]] = []
+        self._last_size: tuple[int, int] = (0, 0)
+        self.bind("<Configure>", self._on_resize, add="+")
+
+    def _on_resize(self, event) -> None:
+        size = (event.width, event.height)
+        if self._last_grid and size != self._last_size and event.width > 10:
+            self.render(self._last_grid)
 
     def render(self, grid: list[list[int]]):
+        self._last_grid = grid
         self.delete("all")
         if not grid:
             return
         w = self.winfo_width() or 800
         h = self.winfo_height() or 140
+        self._last_size = (w, h)
         rows, cols = 7, 24
         pad_left, pad_top = 50, 18
         cell_w = (w - pad_left - 8) / cols
@@ -242,12 +413,7 @@ class Heatmap(tk.Canvas):
 
         today = datetime.now().date()
         for d in range(rows):
-            day_date = today
-            try:
-                from datetime import timedelta
-                day_date = today - timedelta(days=d)
-            except Exception:
-                pass
+            day_date = today - timedelta(days=d)
             self.create_text(pad_left - 8, pad_top + d * cell_h + cell_h / 2,
                              text=day_date.strftime("%a"), fill=MUTED_2,
                              font=("Segoe UI", 8), anchor="e")
@@ -312,6 +478,15 @@ class Dashboard(ctk.CTk):
         self.minsize(900, 660)
         self.configure(fg_color=BG_BASE)
 
+        self._collector = widget.UsageCollector(cache_path=widget.DEFAULT_CACHE_PATH)
+        self._diff = RenderDiffTracker()
+        self._coordinator = RefreshCoordinator(
+            fetch_fn=lambda: query(self._collector),
+            on_result=self._render,
+            schedule_ui=lambda fn: self.after(0, fn),
+        )
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
+
         # Try to load icon
         try:
             self.iconbitmap(default=str(ICON_ICO))
@@ -327,7 +502,7 @@ class Dashboard(ctk.CTk):
         left.pack(side="left")
         ctk.CTkLabel(left, text="AI USAGE", font=("Segoe UI Semibold", 18),
                      text_color=TEXT).pack(anchor="w")
-        self._gen = ctk.CTkLabel(left, text="—", font=("Segoe UI", 11),
+        self._gen = ctk.CTkLabel(left, text="loading...", font=("Segoe UI", 11),
                                  text_color=MUTED)
         self._gen.pack(anchor="w", pady=(2, 0))
 
@@ -418,21 +593,25 @@ class Dashboard(ctk.CTk):
         self._codex_table = ctk.CTkFrame(codex_table_card, fg_color="transparent")
         self._codex_table.pack(fill="x", padx=14, pady=(0, 14))
 
-        self.after(100, self._refresh)
+        # Kick off the initial refresh off the UI thread so the window paints
+        # immediately without freezing during cold scans.
+        self.after(50, self._schedule_refresh)
         self.after(REFRESH_SECONDS * 1000, self._tick)
+
+    def _on_close(self):
+        self._coordinator.close()
+        self.destroy()
+
+    def _schedule_refresh(self):
+        self._coordinator.request_refresh()
 
     def _user_refresh(self):
-        self._gen.configure(text="refreshing...")
-        threading.Thread(target=self._refresh, daemon=True).start()
+        if self._coordinator.request_refresh():
+            self._gen.configure(text="refreshing...")
 
     def _tick(self):
-        threading.Thread(target=self._refresh, daemon=True).start()
+        self._coordinator.request_refresh()
         self.after(REFRESH_SECONDS * 1000, self._tick)
-
-    def _refresh(self):
-        data = query()
-        # Bounce back to Tk thread
-        self.after(0, lambda: self._render(data))
 
     def _render(self, d: dict):
         if not d or d.get("_error"):
@@ -483,7 +662,7 @@ class Dashboard(ctk.CTk):
         self._burn.set(f"{fmt_num(burn.get('tokens_last_60min', 0))} tk/h",
                        f"{fmt_money(burn.get('cost_last_60min', 0))} in the last hour")
 
-        # Model donut
+        # Model donut + legend (only rebuild when values change)
         by_model = c.get("by_model", {}) or {}
         order = [k for k in ("opus", "sonnet", "haiku") if k in by_model]
         slices, legend_rows = [], []
@@ -495,20 +674,23 @@ class Dashboard(ctk.CTk):
             cost = m.get("cost", 0)
             total_cost += cost
             slices.append({"value": tok, "color": colors[k], "name": k, "cost": cost, "tok": tok})
-            legend_rows.append((k, colors[k], tok, cost))
-        self._donut.render(slices, fmt_money(total_cost))
+            legend_rows.append((k, colors[k], tok, round(float(cost), 4)))
 
-        for child in self._legend.winfo_children():
-            child.destroy()
-        for name, col, tok, cost in legend_rows:
-            row = ctk.CTkFrame(self._legend, fg_color="transparent")
-            row.pack(fill="x", pady=3)
-            swatch = ctk.CTkFrame(row, fg_color=col, width=10, height=10, corner_radius=3)
-            swatch.pack(side="left")
-            ctk.CTkLabel(row, text=" " + name.capitalize(), font=("Segoe UI", 11),
-                         text_color=TEXT, anchor="w").pack(side="left", padx=(6, 0))
-            ctk.CTkLabel(row, text=f"{fmt_num(tok)} · {fmt_money(cost)}",
-                         font=("Segoe UI", 10), text_color=MUTED, anchor="e").pack(side="right")
+        donut_key = (legend_rows, round(float(total_cost), 4))
+        if self._diff.needs_render("claude_donut", donut_key):
+            self._donut.render(slices, fmt_money(total_cost))
+            for child in self._legend.winfo_children():
+                child.destroy()
+            for name, col, tok, cost in legend_rows:
+                row = ctk.CTkFrame(self._legend, fg_color="transparent")
+                row.pack(fill="x", pady=3)
+                swatch = ctk.CTkFrame(row, fg_color=col, width=10, height=10, corner_radius=3)
+                swatch.pack(side="left")
+                ctk.CTkLabel(row, text=" " + name.capitalize(), font=("Segoe UI", 11),
+                             text_color=TEXT, anchor="w").pack(side="left", padx=(6, 0))
+                ctk.CTkLabel(row, text=f"{fmt_num(tok)} · {fmt_money(cost)}",
+                             font=("Segoe UI", 10), text_color=MUTED, anchor="e").pack(side="right")
+            self._diff.mark_rendered("claude_donut", donut_key)
 
         codex_models = []
         for name, m in (codex.get("by_model", {}) or {}).items():
@@ -522,9 +704,14 @@ class Dashboard(ctk.CTk):
         codex_models.sort(key=lambda r: r["weight"], reverse=True)
         self._codex_models.set_rows(codex_models)
 
-        # Heatmap (deferred until canvas has a size)
-        self.update_idletasks()
-        self._heat.render(c.get("heatmap", []))
+        # Heatmap (skip redraw at idle when grid & date haven't changed)
+        today_label = d.get("today_label")
+        heatmap_grid = c.get("heatmap", [])
+        heatmap_key = (heatmap_grid, today_label)
+        if self._diff.needs_render("heatmap", heatmap_key):
+            self.update_idletasks()
+            self._heat.render(heatmap_grid)
+            self._diff.mark_rendered("heatmap", heatmap_key)
 
         # Projects
         self._projects.set_rows([
@@ -538,66 +725,89 @@ class Dashboard(ctk.CTk):
             for t in (c.get("tools", []) or [])
         ])
 
-        # Daily table
-        for child in self._table.winfo_children():
-            child.destroy()
-        cols = ("Date", "Tokens", "Input", "Output", "Cache R", "Cost", "Msgs")
-        widths = (110, 90, 80, 80, 110, 80, 70)
-        header = ctk.CTkFrame(self._table, fg_color="transparent")
-        header.pack(fill="x")
-        for i, name in enumerate(cols):
-            anchor = "w" if i == 0 else "e"
-            ctk.CTkLabel(header, text=name.upper(), font=("Segoe UI", 9),
-                         text_color=MUTED_2, anchor=anchor, width=widths[i]).pack(side="left", padx=2)
-        today_label = d.get("today_label")
-        for r in (c.get("daily", []) or []):
-            row = ctk.CTkFrame(self._table, fg_color="transparent")
-            row.pack(fill="x", pady=1)
-            is_today = r.get("date") == today_label
-            vals = (
-                r.get("date", ""),
-                fmt_num(r.get("tokens", 0)),
-                fmt_num(r.get("input", 0)),
-                fmt_num(r.get("output", 0)),
-                fmt_num(r.get("cache_r", 0)),
-                fmt_money(r.get("cost", 0)),
-                f"{r.get('messages', 0):,}",
-            )
-            for i, v in enumerate(vals):
+        # Daily table (Claude)
+        claude_daily = c.get("daily", []) or []
+        claude_daily_key = (
+            today_label,
+            tuple(
+                (r.get("date", ""), r.get("tokens", 0), r.get("input", 0), r.get("output", 0),
+                 r.get("cache_r", 0), round(float(r.get("cost", 0) or 0), 4), r.get("messages", 0))
+                for r in claude_daily
+            ),
+        )
+        if self._diff.needs_render("claude_daily", claude_daily_key):
+            for child in self._table.winfo_children():
+                child.destroy()
+            cols = ("Date", "Tokens", "Input", "Output", "Cache R", "Cost", "Msgs")
+            widths = (110, 90, 80, 80, 110, 80, 70)
+            header = ctk.CTkFrame(self._table, fg_color="transparent")
+            header.pack(fill="x")
+            for i, name in enumerate(cols):
                 anchor = "w" if i == 0 else "e"
-                color = ACCENT_CLAUDE if is_today and i == 0 else (TEXT if i == 0 else MUTED)
-                ctk.CTkLabel(row, text=v, font=("Segoe UI", 11),
-                             text_color=color, anchor=anchor, width=widths[i]).pack(side="left", padx=2)
+                ctk.CTkLabel(header, text=name.upper(), font=("Segoe UI", 9),
+                             text_color=MUTED_2, anchor=anchor, width=widths[i]).pack(side="left", padx=2)
+            for r in claude_daily:
+                row = ctk.CTkFrame(self._table, fg_color="transparent")
+                row.pack(fill="x", pady=1)
+                is_today = r.get("date") == today_label
+                vals = (
+                    r.get("date", ""),
+                    fmt_num(r.get("tokens", 0)),
+                    fmt_num(r.get("input", 0)),
+                    fmt_num(r.get("output", 0)),
+                    fmt_num(r.get("cache_r", 0)),
+                    fmt_money(r.get("cost", 0)),
+                    f"{r.get('messages', 0):,}",
+                )
+                for i, v in enumerate(vals):
+                    anchor = "w" if i == 0 else "e"
+                    color = ACCENT_CLAUDE if is_today and i == 0 else (TEXT if i == 0 else MUTED)
+                    ctk.CTkLabel(row, text=v, font=("Segoe UI", 11),
+                                 text_color=color, anchor=anchor, width=widths[i]).pack(side="left", padx=2)
+            self._diff.mark_rendered("claude_daily", claude_daily_key)
 
-        for child in self._codex_table.winfo_children():
-            child.destroy()
-        codex_cols = ("Date", "Tokens", "Input", "Output", "Cached", "Reasoning", "Cost", "Sessions")
-        codex_widths = (110, 90, 90, 80, 100, 100, 80, 80)
-        codex_header = ctk.CTkFrame(self._codex_table, fg_color="transparent")
-        codex_header.pack(fill="x")
-        for i, name in enumerate(codex_cols):
-            anchor = "w" if i == 0 else "e"
-            ctk.CTkLabel(codex_header, text=name.upper(), font=("Segoe UI", 9),
-                         text_color=MUTED_2, anchor=anchor, width=codex_widths[i]).pack(side="left", padx=2)
-        for r in (codex.get("daily", []) or []):
-            row = ctk.CTkFrame(self._codex_table, fg_color="transparent")
-            row.pack(fill="x", pady=1)
-            is_today = r.get("date") == today_label
-            vals = (
-                r.get("date", ""),
-                fmt_num(r.get("tokens", 0)),
-                fmt_num(r.get("input", 0)),
-                fmt_num(r.get("output", 0)),
-                fmt_num(r.get("cached", 0)),
-                fmt_num(r.get("reasoning", 0)),
-                fmt_money(r.get("cost", 0)),
-                f"{r.get('sessions', 0):,}",
-            )
-            for i, v in enumerate(vals):
+        # Daily table (Codex)
+        codex_daily = codex.get("daily", []) or []
+        codex_daily_key = (
+            today_label,
+            tuple(
+                (r.get("date", ""), r.get("tokens", 0), r.get("input", 0), r.get("output", 0),
+                 r.get("cached", 0), r.get("reasoning", 0), round(float(r.get("cost", 0) or 0), 4),
+                 r.get("sessions", 0))
+                for r in codex_daily
+            ),
+        )
+        if self._diff.needs_render("codex_daily", codex_daily_key):
+            for child in self._codex_table.winfo_children():
+                child.destroy()
+            codex_cols = ("Date", "Tokens", "Input", "Output", "Cached", "Reasoning", "Cost", "Sessions")
+            codex_widths = (110, 90, 90, 80, 100, 100, 80, 80)
+            codex_header = ctk.CTkFrame(self._codex_table, fg_color="transparent")
+            codex_header.pack(fill="x")
+            for i, name in enumerate(codex_cols):
                 anchor = "w" if i == 0 else "e"
-                color = ACCENT_CODEX if is_today and i == 0 else (TEXT if i == 0 else MUTED)
-                ctk.CTkLabel(row, text=v, font=("Segoe UI", 11),
-                             text_color=color, anchor=anchor, width=codex_widths[i]).pack(side="left", padx=2)
+                ctk.CTkLabel(codex_header, text=name.upper(), font=("Segoe UI", 9),
+                             text_color=MUTED_2, anchor=anchor, width=codex_widths[i]).pack(side="left", padx=2)
+            for r in codex_daily:
+                row = ctk.CTkFrame(self._codex_table, fg_color="transparent")
+                row.pack(fill="x", pady=1)
+                is_today = r.get("date") == today_label
+                vals = (
+                    r.get("date", ""),
+                    fmt_num(r.get("tokens", 0)),
+                    fmt_num(r.get("input", 0)),
+                    fmt_num(r.get("output", 0)),
+                    fmt_num(r.get("cached", 0)),
+                    fmt_num(r.get("reasoning", 0)),
+                    fmt_money(r.get("cost", 0)),
+                    f"{r.get('sessions', 0):,}",
+                )
+                for i, v in enumerate(vals):
+                    anchor = "w" if i == 0 else "e"
+                    color = ACCENT_CODEX if is_today and i == 0 else (TEXT if i == 0 else MUTED)
+                    ctk.CTkLabel(row, text=v, font=("Segoe UI", 11),
+                                 text_color=color, anchor=anchor, width=codex_widths[i]).pack(side="left", padx=2)
+            self._diff.mark_rendered("codex_daily", codex_daily_key)
 
 
 def main():

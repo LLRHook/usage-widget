@@ -17,6 +17,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import functools
 import json
 import os
 import subprocess
@@ -25,9 +26,16 @@ import threading
 import time
 import winreg
 from pathlib import Path
+from tempfile import gettempdir
+from typing import Callable
 
 from PIL import Image, ImageDraw, ImageFont
-import pystray
+try:
+    import pystray
+except ImportError:  # pragma: no cover - allows headless unit testing without pystray
+    pystray = None  # type: ignore[assignment]
+
+import widget
 
 HERE = Path(__file__).resolve().parent
 WIDGET_PY = HERE / "widget.py"
@@ -35,6 +43,7 @@ PROBE_PY  = HERE / "probe_claude.py"
 NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 RUN_VALUE = "AI Usage Tray"
+RATELIMIT_CACHE_SECONDS = 300
 _dashboard_proc: subprocess.Popen | None = None
 _dashboard_lock = threading.Lock()
 
@@ -62,8 +71,9 @@ def find_python(name: str) -> Path:
     raise FileNotFoundError(name)
 
 
+@functools.lru_cache(maxsize=16)
 def load_font(px: int) -> ImageFont.ImageFont:
-    """Try Segoe UI Bold for crisp Win11 look; fall back to default."""
+    """Try Segoe UI Bold for crisp Win11 look; fall back to default (cached)."""
     for p in (
         r"C:\Windows\Fonts\seguibl.ttf",   # Segoe UI Black
         r"C:\Windows\Fonts\seguisb.ttf",   # Segoe UI Semibold
@@ -127,36 +137,90 @@ def fmt_pct(x: float | None) -> str:
     return f"{x:.0f}%" if x is not None else "—"
 
 
+def fmt_tok(n) -> str:
+    n = float(n or 0)
+    if n >= 1e9:  return f"{n/1e9:.1f}B"
+    if n >= 1e6:  return f"{n/1e6:.0f}M"
+    if n >= 1e3:  return f"{n/1e3:.0f}k"
+    return f"{int(n)}"
+
+
+def _read_fresh_ratelimit_cache(cache_path: Path, max_age: float = RATELIMIT_CACHE_SECONDS) -> dict | None:
+    """Read cached Claude rate-limit headers when still fresh to avoid spawning
+    a Python subprocess every minute while idle."""
+    if not cache_path.exists():
+        return None
+    try:
+        cached = json.loads(cache_path.read_text(encoding="utf-8"))
+        if not isinstance(cached, dict):
+            return None
+        fetched = float(cached.get("_fetched_at_unix", 0) or 0)
+        if fetched > 0 and (time.time() - fetched) < max_age:
+            return cached
+    except (OSError, ValueError, TypeError, json.JSONDecodeError):
+        return None
+    return None
+
+
 # ----------------------------- data acquisition ---------------------------------
 
 class Stats:
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        collector: widget.UsageCollector | None = None,
+        probe_fn: Callable[[], dict] | None = None,
+        ratelimit_cache_path: Path | None = None,
+    ) -> None:
         self._lock = threading.Lock()
         self.snapshot: dict = {}
-
-    def refresh(self) -> dict:
-        py = find_python("python.exe")
-        data_error = None
-        try:
-            raw = subprocess.check_output(
-                [str(py), str(WIDGET_PY), "--json"],
-                stderr=subprocess.DEVNULL, encoding="utf-8", timeout=15,
-                creationflags=NO_WINDOW,
+        self._ratelimit_cache_path = (
+            ratelimit_cache_path
+            if ratelimit_cache_path is not None
+            else Path(gettempdir()) / "claude_ratelimits.json"
+        )
+        self._collector = (
+            collector
+            if collector is not None
+            else widget.UsageCollector(
+                cache_path=widget.DEFAULT_CACHE_PATH,
+                ratelimit_cache_path=self._ratelimit_cache_path,
             )
-            data = json.loads(raw)
-        except Exception as e:
-            data_error = str(e)
-            data = None
+        )
+        self._probe_fn = probe_fn
+
+    def _fetch_plan(self) -> dict:
+        if self._probe_fn is not None:
+            try:
+                res = self._probe_fn()
+                return res if isinstance(res, dict) else {}
+            except Exception:
+                return {}
+
+        cached = _read_fresh_ratelimit_cache(self._ratelimit_cache_path)
+        if cached is not None:
+            return cached
 
         try:
+            py = find_python("python.exe")
             raw = subprocess.check_output(
                 [str(py), str(PROBE_PY)],
                 stderr=subprocess.DEVNULL, encoding="utf-8", timeout=15,
                 creationflags=NO_WINDOW,
             )
-            plan = json.loads(raw or "{}")
+            parsed = json.loads(raw or "{}")
+            return parsed if isinstance(parsed, dict) else {}
         except Exception:
-            plan = {}
+            return {}
+
+    def refresh(self) -> dict:
+        data_error = None
+        try:
+            data = self._collector.collect()
+        except Exception as e:
+            data_error = str(e)
+            data = None
+
+        plan = self._fetch_plan()
 
         if data is None:
             with self._lock:
@@ -225,6 +289,51 @@ ICONS = [
 ]
 
 
+def compute_icon_specs(snapshot: dict) -> dict[str, tuple[str, float | None, str]]:
+    """Compute canonical (value_text, quantized_util, tooltip_title) per icon."""
+    specs: dict[str, tuple[str, float | None, str]] = {}
+    for slug, label, _accent in ICONS:
+        s = snapshot.get(slug, {}) or {}
+        if s.get("fallback"):
+            value = fmt_tok(s.get("tokens"))
+            util_key = None
+            title = f"{label}: {value} tokens used (plan % unavailable)"
+        else:
+            value = fmt_pct(s.get("left"))
+            raw_util = s.get("used")
+            util_key = None if raw_util is None else round(float(raw_util), 1)
+            title = f"{label}: {value} left"
+        specs[slug] = (value, util_key, title)
+    return specs
+
+
+def apply_icon_updates(
+    icons: list,
+    snapshot: dict,
+    last_specs: dict[str, tuple[str, float | None, str]],
+    render_fn=render_icon,
+) -> int:
+    """Update only tray icons whose rendered value, utilization, or title changed.
+
+    Returns the number of icons actually re-rendered and pushed to the tray.
+    """
+    specs = compute_icon_specs(snapshot)
+    updated = 0
+    for ico, (slug, _label, accent) in zip(icons, ICONS):
+        spec = specs[slug]
+        if last_specs.get(slug) == spec:
+            continue
+        value, util_key, title = spec
+        try:
+            ico.icon = render_fn(value, accent, util_key)
+            ico.title = title
+            last_specs[slug] = spec
+            updated += 1
+        except Exception:
+            pass
+    return updated
+
+
 def open_dashboard(_icon=None, _item=None) -> None:
     global _dashboard_proc
     with _dashboard_lock:
@@ -240,10 +349,9 @@ def open_dashboard(_icon=None, _item=None) -> None:
 
 
 def build_icon(slug: str, label: str, accent: tuple, stats: Stats,
-               force_refresh) -> pystray.Icon:
-    snap = stats.get().get(slug, {})
-    value = fmt_pct(snap.get("left"))
-    util  = snap.get("used")
+               force_refresh, quit_all) -> pystray.Icon:
+    specs = compute_icon_specs(stats.get())
+    value, util, title = specs[slug]
     image = render_icon(value, accent, util)
 
     def click(icon, item=None):
@@ -252,12 +360,14 @@ def build_icon(slug: str, label: str, accent: tuple, stats: Stats,
     def refresh_clicked(icon, item):
         force_refresh()
 
+    def quit_clicked(icon, item):
+        quit_all()
+
     menu = pystray.Menu(
         pystray.MenuItem("Open dashboard", click, default=True),
         pystray.MenuItem("Refresh now",    refresh_clicked),
-        pystray.MenuItem("Quit",           lambda i, _: i.stop_all() if hasattr(i, 'stop_all') else i.stop()),
+        pystray.MenuItem("Quit",           quit_clicked),
     )
-    title = f"{label}: {value} left"
     return pystray.Icon(name=f"ai-usage-{slug}",
                         icon=image, title=title, menu=menu)
 
@@ -270,61 +380,48 @@ def main_loop() -> int:
     icons: list[pystray.Icon] = []
     threads: list[threading.Thread] = []
     refresh_event = threading.Event()
+    stop_event = threading.Event()
+    last_specs: dict[str, tuple[str, float | None, str]] = {}
 
     def force_refresh():
         refresh_event.set()
 
+    def quit_all():
+        stop_event.set()
+        refresh_event.set()
+        for ico in list(icons):
+            try:
+                ico.stop()
+            except Exception:
+                pass
+
+    initial_specs = compute_icon_specs(stats.get())
     for slug, label, accent in ICONS:
-        ico = build_icon(slug, label, accent, stats, force_refresh)
+        ico = build_icon(slug, label, accent, stats, force_refresh, quit_all)
         icons.append(ico)
+        last_specs[slug] = initial_specs[slug]
         t = threading.Thread(target=ico.run, daemon=True, name=f"tray-{slug}")
         t.start()
         threads.append(t)
 
     # Wait briefly for icons to appear in the tray before our first update push.
     time.sleep(0.5)
-
-    def fmt_tok(n):
-        n = float(n or 0)
-        if n >= 1e9:  return f"{n/1e9:.1f}B"
-        if n >= 1e6:  return f"{n/1e6:.0f}M"
-        if n >= 1e3:  return f"{n/1e3:.0f}k"
-        return f"{int(n)}"
-
-    def update_all() -> None:
-        snap = stats.get()
-        for ico, (slug, label, accent) in zip(icons, ICONS):
-            s = snap.get(slug, {})
-            if s.get("fallback"):
-                value = fmt_tok(s.get("tokens"))
-                util  = None
-                title = f"{label}: {value} tokens used (plan % unavailable)"
-            else:
-                value = fmt_pct(s.get("left"))
-                util  = s.get("used")
-                title = f"{label}: {value} left"
-            try:
-                ico.icon  = render_icon(value, accent, util)
-                ico.title = title
-            except Exception:
-                pass
-
-    update_all()
+    apply_icon_updates(icons, stats.get(), last_specs)
 
     # Refresh once a minute. The "force_refresh" event lets the right-click
     # menu's "Refresh now" cut in early.
     try:
-        while True:
+        while not stop_event.is_set():
             if refresh_event.wait(timeout=POLL_SECONDS):
                 refresh_event.clear()
+            if stop_event.is_set():
+                break
             stats.refresh()
-            update_all()
+            apply_icon_updates(icons, stats.get(), last_specs)
     except KeyboardInterrupt:
         pass
     finally:
-        for ico in icons:
-            try: ico.stop()
-            except Exception: pass
+        quit_all()
 
     return 0
 
