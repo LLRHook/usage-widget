@@ -21,6 +21,32 @@ Each icon shows percentage left. Clicking any icon opens the native stats dashbo
 
 ![Tray demo](docs/media/tray-demo.gif)
 
+## How to read the estimates
+
+The Codex card, model list, command-line summary and offline fixture report
+use a common Standard text-rate estimate. The API-equivalent value cannot
+tell you how much a subscription, credit pack or invoice cost. A rate-only
+event does not reset the previous token counters.
+
+- [OpenAI's pricing table](https://developers.openai.com/api/docs/pricing)
+  and the [GPT-6.2 Astra model page](https://developers.openai.com/api/docs/models/gpt-6.2-astra)
+  supply the GPT-6 text rates checked on January 1, 2027. They cover GPT-6.3
+  Astra, 6.2 Astra, 6.2 Sol, 6.1 Terra and 6 Luna. Older entries retain the
+  existing bundled estimates.
+- Each positive counter interval is treated as one request. Above 272,000
+  input tokens including cached input, the long rates apply to that whole
+  interval. Some logs consolidate requests. The estimate ignores actual
+  service tier, separate cache writes, tool calls, discounts and subscriptions.
+- **No rate** means the Codex tokens have no matching price. **Partial**
+  means only some have a price. CLI JSON preserves the known subtotal in
+  `cost` and reports `unpriced_tokens` as well. The daily fixture report
+  leaves its estimate empty when any record is unpriced.
+
+For a fictional Astra example, run
+`python daily_summary.py --date 2026-12-31 --fixture-dir examples/standard`.
+The timestamp is noon Eastern. Select the matching local date in other time
+zones. The example has 9,050 tokens and a Standard API estimate of USD 0.0444.
+
 ## Try a daily summary offline
 
 From the checkout, run this command with Python 3.11+ to try the [fictional fixtures](examples/daily). It needs only the standard library. It prints one JSON report and exits without starting the tray, checking accounts, using the network, or reading the widget's caches.

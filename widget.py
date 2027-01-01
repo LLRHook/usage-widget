@@ -501,7 +501,7 @@ def _empty_codex_file_state() -> dict:
         "by_model": {},
         "totals": {
             "input": 0, "output": 0, "reasoning": 0, "cached": 0,
-            "tokens": 0, "cost": 0.0, "sessions": 0,
+            "tokens": 0, "unpriced_tokens": 0, "cost": 0.0, "sessions": 0,
         },
         "previous_usage": None,
         "session_has_usage": False,
@@ -622,7 +622,18 @@ def _apply_codex_record(
                 stats["malformed_lines"] += 1
             return
         ts = parse_ts(rec.get("timestamp")) or fallback_now
-        current_usage = codex_usage_totals(ttu or {})
+        rl = payload.get("rate_limits")
+        if isinstance(rl, dict) and rl:
+            _record_codex_rate_limit(state, ts.timestamp(), rl)
+            plan = rl.get("plan_type")
+            if isinstance(plan, str) and plan:
+                state["last_plan"] = plan
+
+        # Some notifications refresh limits without a usage sample. Such an
+        # event must not turn the next cumulative total into a fresh session.
+        if not isinstance(ttu, dict) or not ("input_tokens" in ttu and "output_tokens" in ttu):
+            return
+        current_usage = codex_usage_totals(ttu)
         delta = codex_usage_delta(current_usage, state["previous_usage"])
         state["previous_usage"] = current_usage
 
@@ -634,7 +645,7 @@ def _apply_codex_record(
         if b is None:
             b = {
                 "input": 0, "output": 0, "reasoning": 0, "cached": 0,
-                "tokens": 0, "cost": 0.0, "sessions": 0,
+                "tokens": 0, "unpriced_tokens": 0, "cost": 0.0, "sessions": 0,
             }
             state["by_day"][day] = b
 
@@ -658,20 +669,16 @@ def _apply_codex_record(
         if mb is None:
             mb = {
                 "input": 0, "output": 0, "reasoning": 0, "cached": 0,
-                "tokens": 0, "cost": 0.0, "messages": 0,
+                "tokens": 0, "unpriced_tokens": 0, "cost": 0.0, "messages": 0,
             }
             state["by_model"][price_model] = mb
         for key in ("input", "output", "reasoning", "cached", "tokens"):
             mb[key] += delta[key]
         mb["cost"] += cost
         mb["messages"] += 1
-
-        rl = payload.get("rate_limits")
-        if isinstance(rl, dict) and rl:
-            _record_codex_rate_limit(state, ts.timestamp(), rl)
-            plan = rl.get("plan_type")
-            if isinstance(plan, str) and plan:
-                state["last_plan"] = plan
+        if not price:
+            for bucket in (b, totals, mb):
+                bucket["unpriced_tokens"] += delta["tokens"]
 
 
 # ---------- Incremental Collector ----------
@@ -822,7 +829,7 @@ def _deserialize_codex_state(raw: dict) -> dict | None:
     totals = raw.get("totals")
     if not isinstance(totals, dict):
         return None
-    for k in ("input", "output", "reasoning", "cached", "tokens", "sessions"):
+    for k in ("input", "output", "reasoning", "cached", "tokens", "sessions", "unpriced_tokens"):
         if not _is_nonneg_int(totals.get(k)):
             return None
     if not _is_finite_num(totals.get("cost")):
@@ -834,7 +841,7 @@ def _deserialize_codex_state(raw: dict) -> dict | None:
     for d, b in by_day.items():
         if not isinstance(d, str) or not isinstance(b, dict):
             return None
-        for k in ("input", "output", "reasoning", "cached", "tokens", "sessions"):
+        for k in ("input", "output", "reasoning", "cached", "tokens", "sessions", "unpriced_tokens"):
             if not _is_nonneg_int(b.get(k)):
                 return None
         if not _is_finite_num(b.get("cost")):
@@ -846,7 +853,7 @@ def _deserialize_codex_state(raw: dict) -> dict | None:
     for m, mb in by_model.items():
         if not isinstance(m, str) or not isinstance(mb, dict):
             return None
-        for k in ("input", "output", "reasoning", "cached", "tokens", "messages"):
+        for k in ("input", "output", "reasoning", "cached", "tokens", "messages", "unpriced_tokens"):
             if not _is_nonneg_int(mb.get(k)):
                 return None
         if not _is_finite_num(mb.get("cost")):
@@ -1369,18 +1376,18 @@ class UsageCollector:
     def _aggregate_codex(self, found: bool) -> dict:
         totals = {
             "input": 0, "output": 0, "reasoning": 0, "cached": 0,
-            "tokens": 0, "cost": 0.0, "sessions": 0, "plan": None,
+            "tokens": 0, "unpriced_tokens": 0, "cost": 0.0, "sessions": 0, "plan": None,
             "model": None, "pricing_model": None,
         }
         if not found:
             return {"by_day": {}, "totals": totals, "rate_limits": None, "found": False}
 
         by_day: dict[str, dict] = defaultdict(lambda: {
-            "input": 0, "output": 0, "reasoning": 0, "cached": 0, "tokens": 0,
+            "input": 0, "output": 0, "reasoning": 0, "cached": 0, "tokens": 0, "unpriced_tokens": 0,
             "cost": 0.0, "sessions": 0,
         })
         by_model: dict[str, dict] = defaultdict(lambda: {
-            "input": 0, "output": 0, "reasoning": 0, "cached": 0, "tokens": 0,
+            "input": 0, "output": 0, "reasoning": 0, "cached": 0, "tokens": 0, "unpriced_tokens": 0,
             "cost": 0.0, "messages": 0,
         })
         rate_candidates: list[tuple[datetime, dict]] = []
@@ -1389,18 +1396,18 @@ class UsageCollector:
             st = self._codex_files[path_str]
             for day, b in st["by_day"].items():
                 dst = by_day[day]
-                for key in ("input", "output", "reasoning", "cached", "tokens", "sessions"):
+                for key in ("input", "output", "reasoning", "cached", "tokens", "sessions", "unpriced_tokens"):
                     dst[key] += b[key]
                 dst["cost"] += b["cost"]
 
             for model_name, mb in st["by_model"].items():
                 dst_m = by_model[model_name]
-                for key in ("input", "output", "reasoning", "cached", "tokens", "messages"):
+                for key in ("input", "output", "reasoning", "cached", "tokens", "messages", "unpriced_tokens"):
                     dst_m[key] += mb[key]
                 dst_m["cost"] += mb["cost"]
 
             ft = st["totals"]
-            for key in ("input", "output", "reasoning", "cached", "tokens", "sessions"):
+            for key in ("input", "output", "reasoning", "cached", "tokens", "sessions", "unpriced_tokens"):
                 totals[key] += ft[key]
             totals["cost"] += ft["cost"]
 
@@ -1538,6 +1545,14 @@ def fmt_money(n: float) -> str:
     return f"${n:,.2f}"
 
 
+def codex_value_label(bucket: dict) -> str:
+    missing = bucket.get("unpriced_tokens", 0)
+    if missing:
+        return "No rate" if missing >= bucket.get("tokens", 0) else "Partial"
+    value = float(bucket.get("cost", 0) or 0)
+    return "<$0.01" if 0 < value < 0.01 else fmt_money(value)
+
+
 def claude_window_tokens(hours: float, now: datetime | None = None) -> int:
     """Sum Claude tokens (input+output+cache) over the last N hours from JSONLs."""
     now_local = now.astimezone() if now is not None else datetime.now().astimezone()
@@ -1664,6 +1679,7 @@ def build_view(
             "cached":    xb.get("cached", 0),
             "reasoning": xb.get("reasoning", 0),
             "cost":      xb.get("cost", 0.0),
+            "unpriced_tokens": xb.get("unpriced_tokens", 0),
             "sessions":  xb.get("sessions", 0),
         })
 
@@ -1707,6 +1723,7 @@ def build_view(
                 "reasoning": float(x_today.get("reasoning", 0)),
                 "cached": float(x_today.get("cached", 0)),
                 "cost": float(x_today.get("cost", 0)),
+                "unpriced_tokens": x_today.get("unpriced_tokens", 0),
                 "sessions": int(x_today.get("sessions", 0) or 0),
             },
             "totals": codex["totals"],
@@ -1716,6 +1733,7 @@ def build_view(
             "daily": codex_daily_table,
             "week_tokens": week_codex_tokens,
             "week_cost": week_codex_cost,
+            "week_unpriced_tokens": sum(row["unpriced_tokens"] for row in codex_daily_table),
             "series_tokens": series(codex["by_day"], "tokens"),
             "series_cost": series(codex["by_day"], "cost"),
         },
@@ -1750,7 +1768,7 @@ def main() -> int:
         print(f"  Claude today: {fmt_num(view['claude']['today']['tokens'])} tokens · "
               f"{fmt_money(view['claude']['today']['cost'])}")
         print(f"  Codex today:  {fmt_num(view['codex']['today']['tokens'])} tokens · "
-              f"{fmt_money(view['codex']['today']['cost'])} · "
+              f"{codex_value_label(view['codex']['today'])} · "
               f"{view['codex']['today']['sessions']} sessions")
     else:
         print(json.dumps(view, indent=2, default=str))

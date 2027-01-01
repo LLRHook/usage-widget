@@ -71,6 +71,8 @@ def _usage_for_day(day: date, rows: Iterable[Row], seen: set[str]):
                 continue
             info = payload.get("info")
             usage = info.get("total_token_usage") if isinstance(info, dict) else None
+            if usage is None and isinstance(payload.get("rate_limits"), dict):
+                continue
             if when is None or not _valid(usage, CODEX):
                 yield None
                 continue

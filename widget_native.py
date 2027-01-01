@@ -539,7 +539,7 @@ class Dashboard(ctk.CTk):
         self._tok    = StatCard(snap, "Claude tokens today"); self._tok.grid(row=0, column=0, padx=4, pady=(0, 8), sticky="nsew")
         self._cost   = StatCard(snap, "Claude API value today"); self._cost.grid(row=0, column=1, padx=4, pady=(0, 8), sticky="nsew")
         self._codex_tok = StatCard(snap, "Codex tokens today"); self._codex_tok.grid(row=0, column=2, padx=4, pady=(0, 8), sticky="nsew")
-        self._codex_cost = StatCard(snap, "Codex API value today"); self._codex_cost.grid(row=1, column=0, padx=4, sticky="nsew")
+        self._codex_cost = StatCard(snap, "Codex Standard estimate"); self._codex_cost.grid(row=1, column=0, padx=4, sticky="nsew")
         self._cache  = StatCard(snap, "Cache hit ratio"); self._cache.grid(row=1, column=1, padx=4, sticky="nsew")
         self._burn   = StatCard(snap, "Burn rate (last 60 min)"); self._burn.grid(row=1, column=2, padx=4, sticky="nsew")
 
@@ -565,7 +565,7 @@ class Dashboard(ctk.CTk):
         self._heat = Heatmap(heat_card)
         self._heat.pack(fill="both", expand=True, padx=14, pady=(4, 14))
 
-        self._codex_models = BarList(body, "Codex models · by API value", ACCENT_CODEX)
+        self._codex_models = BarList(body, "Codex models · by tokens", ACCENT_CODEX)
         self._codex_models.pack(fill="x", padx=8, pady=(0, 14))
 
         # Projects + Tools
@@ -647,11 +647,12 @@ class Dashboard(ctk.CTk):
         codex_today = codex.get("today", {}) or {}
         self._codex_tok.set(fmt_num(codex_today.get("tokens", 0)),
                             f"{int(codex_today.get('sessions', 0) or 0):,} sessions")
-        pricing_model = (codex.get("totals", {}) or {}).get("pricing_model")
-        pricing_detail = f"7d: {fmt_money(codex.get('week_cost', 0))}"
-        if pricing_model:
-            pricing_detail = f"{pricing_detail} · {pricing_model}"
-        self._codex_cost.set(fmt_money(codex_today.get("cost", 0)), pricing_detail)
+        missing = codex.get("week_unpriced_tokens", 0)
+        pricing_detail = (
+            f"7d · {fmt_num(missing)} tokens without rates" if missing
+            else f"7d · {fmt_money(codex.get('week_cost', 0))} estimated"
+        )
+        self._codex_cost.set(widget.codex_value_label(codex_today), pricing_detail)
 
         total_input = (totals.get("input", 0) + totals.get("cache_w", 0) + totals.get("cache_r", 0))
         ratio = (totals.get("cache_r", 0) / total_input * 100) if total_input else 0
@@ -694,12 +695,11 @@ class Dashboard(ctk.CTk):
 
         codex_models = []
         for name, m in (codex.get("by_model", {}) or {}).items():
-            cost = float(m.get("cost", 0) or 0)
             tokens = float(m.get("tokens", 0) or 0)
             codex_models.append({
                 "name": f"{name} · {fmt_num(tokens)} tokens",
-                "weight": cost or tokens,
-                "label": fmt_money(cost),
+                "weight": tokens,
+                "label": widget.codex_value_label(m),
             })
         codex_models.sort(key=lambda r: r["weight"], reverse=True)
         self._codex_models.set_rows(codex_models)
@@ -773,7 +773,7 @@ class Dashboard(ctk.CTk):
             tuple(
                 (r.get("date", ""), r.get("tokens", 0), r.get("input", 0), r.get("output", 0),
                  r.get("cached", 0), r.get("reasoning", 0), round(float(r.get("cost", 0) or 0), 4),
-                 r.get("sessions", 0))
+                 r.get("sessions", 0), r.get("unpriced_tokens", 0))
                 for r in codex_daily
             ),
         )
@@ -799,7 +799,7 @@ class Dashboard(ctk.CTk):
                     fmt_num(r.get("output", 0)),
                     fmt_num(r.get("cached", 0)),
                     fmt_num(r.get("reasoning", 0)),
-                    fmt_money(r.get("cost", 0)),
+                    widget.codex_value_label(r),
                     f"{r.get('sessions', 0):,}",
                 )
                 for i, v in enumerate(vals):

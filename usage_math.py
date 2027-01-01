@@ -14,7 +14,23 @@ CLAUDE_PRICES = {
 
 # OpenAI per-million-token list prices (USD). These are API-value display
 # estimates, not billing-grade numbers for a ChatGPT/Codex subscription.
+# Standard text rates checked 2027-01-01. See the OpenAI pricing and
+# GPT-6.2 Astra model pages linked from the README. Keep the threshold with
+# the table so any change to the rate calculation invalidates old summaries.
+def _standard_text(inp: float, cached: float, out: float) -> dict:
+    return {
+        "in": inp, "cached": cached, "out": out,
+        "long_above": 272_000,
+        "long": {"in": 2 * inp, "cached": 2 * cached, "out": 1.5 * out},
+    }
+
+
 CODEX_PRICES = {
+    "gpt-6.3-astra": _standard_text(8, 0.40, 40),
+    "gpt-6.2-astra": _standard_text(8, 0.40, 40),
+    "gpt-6.2-sol": _standard_text(2, 0.10, 10),
+    "gpt-6.1-terra": _standard_text(1, 0.05, 5),
+    "gpt-6-luna": _standard_text(0.10, 0.01, 0.50),
     "gpt-5.5":            {"in": 5.00, "cached": 0.500, "out": 30.00},
     "gpt-5.4-mini":      {"in": 0.75, "cached": 0.075, "out":  4.50},
     "gpt-5.4":           {"in": 2.50, "cached": 0.250, "out": 15.00},
@@ -82,8 +98,12 @@ def codex_usage_delta(current: dict, previous: dict | None) -> dict:
 
 def codex_price_for_model(model: str | None) -> tuple[str, dict | None]:
     name = model.lower() if isinstance(model, str) else ""
+    if name in CODEX_PRICES:
+        return name, CODEX_PRICES[name]
+    # Only older entries use the legacy dated-alias fallback. A different
+    # variant sharing an Astra prefix may have its own rate.
     for key in sorted(CODEX_PRICES, key=len, reverse=True):
-        if name == key or name.startswith(key + "-"):
+        if not key.startswith("gpt-6") and name.startswith(key + "-"):
             return key, CODEX_PRICES[key]
     return name or "unknown", None
 
@@ -93,6 +113,10 @@ def codex_estimated_cost(usage: dict, price: dict | None) -> float:
         return 0.0
     input_tokens = max(as_int(usage.get("input")), 0)
     cached_tokens = min(max(as_int(usage.get("cached")), 0), input_tokens)
+    # Compare incremental input including cached tokens. Long pricing
+    # applies to the full interval, including output.
+    if "long_above" in price and input_tokens > price["long_above"]:
+        price = price["long"]
     uncached_input = input_tokens - cached_tokens
     output_tokens = max(as_int(usage.get("output")), 0)
     return (
