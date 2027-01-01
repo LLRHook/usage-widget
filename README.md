@@ -135,6 +135,22 @@ run reads the logs. Later polls save only summaries for changed files and
 remove summaries for missing files. Idle polls write nothing. Cache loading
 can take slightly longer than reading a single JSON document.
 
+The dashboard reads one log line at a time. An unfinished line stays at the
+read offset until a later append completes it. This version rebuilds the old
+summary format once. Codex stores the latest reading for each window and one
+peak per reset time. A weekly reading can arrive separately from a shorter
+window. Only readings with the same reset time can raise each other's peak.
+Without a reset time the latest reading stands on its own.
+
+A limits-only event leaves cumulative usage intact. If a sample omits input
+or output, the collector accepts it only if the supplied total shows the
+missing count was zero. A malformed sample cannot reset the next delta.
+
+The dashboard coalesces extra refresh requests into one follow-up. Only Tk's
+main thread schedules and renders updates. A slow scan can have one recovery
+scan without access to the writable summary database. Closing the dashboard
+cancels its timers and discards any late result.
+
 Summaries include local paths, timestamps, identifiers, usage counts, model
 and tool names. They omit prompt and response bodies. Treat the file as private.
 After quitting the app you can delete the summary database. The original logs

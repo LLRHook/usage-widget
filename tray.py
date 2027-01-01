@@ -217,11 +217,19 @@ class Stats:
         data_error = None
         try:
             data = self._collector.collect()
+            if not isinstance(data, dict) or not data:
+                raise ValueError("Invalid usage snapshot")
+            if data.get("_error"):
+                raise ValueError(str(data["_error"]))
+            for name in ("windows", "codex"):
+                if data.get(name) is not None and not isinstance(data[name], dict):
+                    raise ValueError(f"Invalid {name} summary")
+            limits = (data.get("codex") or {}).get("rate_limits")
+            if limits is not None and not isinstance(limits, dict):
+                raise ValueError("Invalid rate limits")
         except Exception as e:
             data_error = str(e)
             data = None
-
-        plan = self._fetch_plan()
 
         if data is None:
             with self._lock:
@@ -230,6 +238,8 @@ class Stats:
                     self.snapshot["error"] = data_error
                     return self.snapshot
             data = {}
+
+        plan = self._fetch_plan()
 
         def util(key: str) -> float | None:
             return measured_percent(plan.get(key), fraction=True)

@@ -14,6 +14,7 @@ Usage:
 from __future__ import annotations
 
 import os
+import queue
 import sys
 import time
 import threading
@@ -105,9 +106,12 @@ def _get_default_collector() -> widget.UsageCollector:
 
 def query(collector: widget.UsageCollector | None = None) -> dict:
     """Collect usage data in-process via UsageCollector (incremental & cached)."""
-    col = collector if collector is not None else _get_default_collector()
     try:
-        return col.collect()
+        col = collector if collector is not None else _get_default_collector()
+        data = col.collect()
+        if not isinstance(data, dict) or not data:
+            return {"_error": "Invalid usage snapshot"}
+        return data
     except Exception as e:
         return {"_error": str(e)}
 
@@ -115,6 +119,30 @@ def query(collector: widget.UsageCollector | None = None) -> dict:
 # ----------------------------------------------------------------------
 # Headless-testable responsiveness helpers
 # ----------------------------------------------------------------------
+
+class DashboardQuery:
+    """Exactly one cache owner and at most one uncached recovery scan."""
+
+    def __init__(self, collector: widget.UsageCollector) -> None:
+        self._collector = collector
+        self._owner = threading.Lock()
+        self._recovery = threading.Lock()
+
+    def __call__(self) -> dict:
+        # A timed-out thread can still be inside collect(). Never mutate
+        # that instance from a second worker or share its writable cache.
+        if self._owner.acquire(blocking=False):
+            try:
+                return query(self._collector)
+            finally:
+                self._owner.release()
+        if not self._recovery.acquire(blocking=False):
+            return {"_error": "Previous scans still running"}
+        try:
+            return query(widget.UsageCollector(cache_path=None))
+        finally:
+            self._recovery.release()
+
 
 class RefreshCoordinator:
     """Runs data refreshes off the UI thread, queues one follow-up refresh
@@ -170,6 +198,11 @@ class RefreshCoordinator:
         ).start()
         return True
 
+    @property
+    def busy(self) -> bool:
+        with self._lock:
+            return self._in_flight and not self._closed
+
     def _worker(self, gen: int) -> None:
         try:
             data = self._fetch_fn()
@@ -180,41 +213,44 @@ class RefreshCoordinator:
             with self._lock:
                 if self._closed or gen < self._min_valid_gen:
                     return
-            self._on_result(data)
+                self._min_valid_gen = gen + 1
+                render = self._on_result
+            render(data)
 
-        launch_followup = False
-        next_gen = 0
         with self._lock:
-            if gen < self._min_valid_gen:
+            if self._closed or gen != self._generation:
                 return
-            closed = self._closed
-            if not closed and self._pending:
-                self._pending = False
-                self._generation += 1
-                next_gen = self._generation
-                self._started_at = self._clock()
-                launch_followup = True
-            else:
+
+        # Publish before marking idle. A final empty UI poll cannot miss
+        # a delivery. Do not hold the lock across synchronous schedulers.
+        try:
+            self._schedule_ui(deliver)
+        except Exception:
+            pass
+
+        with self._lock:
+            if self._closed or gen != self._generation:
+                return
+            if not self._pending:
                 self._in_flight = False
+                return
+            self._pending = False
+            self._generation += 1
+            next_gen = self._generation
+            self._started_at = self._clock()
 
-        if not closed:
-            try:
-                self._schedule_ui(deliver)
-            except Exception:
-                pass
-
-        if launch_followup:
-            threading.Thread(
-                target=self._worker,
-                args=(next_gen,),
-                daemon=True,
-                name="dashboard-refresh",
-            ).start()
+        threading.Thread(
+            target=self._worker,
+            args=(next_gen,),
+            daemon=True,
+            name="dashboard-refresh",
+        ).start()
 
     def close(self) -> None:
         with self._lock:
             self._closed = True
             self._pending = False
+            self._on_result = None  # A worker must not retain the Tk window.
 
 
 class RenderDiffTracker:
@@ -472,12 +508,14 @@ class Dashboard(ctk.CTk):
         self.minsize(900, 660)
         self.configure(fg_color=BG_BASE)
 
-        self._collector = widget.UsageCollector(cache_path=widget.DEFAULT_CACHE_PATH)
         self._diff = RenderDiffTracker()
+        self._inbox: queue.SimpleQueue[Callable[[], None]] = queue.SimpleQueue()
+        self._drain_id = None
+        self._closing = False
         self._coordinator = RefreshCoordinator(
-            fetch_fn=lambda: query(self._collector),
+            fetch_fn=DashboardQuery(widget.UsageCollector(cache_path=widget.DEFAULT_CACHE_PATH)),
             on_result=self._render,
-            schedule_ui=lambda fn: self.after(0, fn),
+            schedule_ui=self._inbox.put,
         )
         self.protocol("WM_DELETE_WINDOW", self._on_close)
 
@@ -593,15 +631,45 @@ class Dashboard(ctk.CTk):
 
         # Kick off the initial refresh off the UI thread so the window paints
         # immediately without freezing during cold scans.
-        self.after(50, self._schedule_refresh)
-        self.after(REFRESH_SECONDS * 1000, self._tick)
+        self._initial_id = self.after(50, self._schedule_refresh)
+        self._tick_id = self.after(REFRESH_SECONDS * 1000, self._tick)
 
     def _on_close(self):
+        if self._closing:
+            return
+        self._closing = True
         self._coordinator.close()
+        for timer in (self._initial_id, self._tick_id, self._drain_id):
+            if timer is not None:
+                self.after_cancel(timer)
         self.destroy()
 
     def _schedule_refresh(self):
-        self._coordinator.request_refresh()
+        self._initial_id = None
+        self._request_refresh()
+
+    def _request_refresh(self):
+        if self._closing:
+            return False
+        started = self._coordinator.request_refresh()
+        if self._drain_id is None:
+            self._drain_id = self.after(16, self._drain)
+        return started
+
+    def _drain(self):
+        """Tk owns every timer, including delivery and shutdown."""
+        self._drain_id = None
+        try:
+            while not self._closing:
+                try:
+                    deliver = self._inbox.get_nowait()
+                except queue.Empty:
+                    break
+                deliver()
+        finally:
+            if (not self._closing and self._drain_id is None
+                    and (self._coordinator.busy or not self._inbox.empty())):
+                self._drain_id = self.after(32, self._drain)
 
     def _open_plan(self):
         # Start with the same example for everyone. No usage data in the URL.
@@ -612,12 +680,13 @@ class Dashboard(ctk.CTk):
             self._gen.configure(text="Open pace.html from the dashboard folder.")
 
     def _user_refresh(self):
-        if self._coordinator.request_refresh():
+        if self._request_refresh():
             self._gen.configure(text="refreshing...")
 
     def _tick(self):
-        self._coordinator.request_refresh()
-        self.after(REFRESH_SECONDS * 1000, self._tick)
+        if not self._closing:
+            self._request_refresh()
+            self._tick_id = self.after(REFRESH_SECONDS * 1000, self._tick)
 
     def _render(self, d: dict):
         if not d or d.get("_error"):

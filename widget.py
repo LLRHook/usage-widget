@@ -17,26 +17,30 @@ import json
 import math
 import os
 import sys
+import tempfile
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from tempfile import gettempdir
 from typing import Iterable
 
+from codex_limits import (
+    empty_limits, merge_codex_rate_limits as merge_codex_rate_limits,
+    merge_limits, record_limit, valid_limits,
+)
 from summary_cache import SummaryStore
 from usage_math import (
     CLAUDE_MODELS, CLAUDE_PRICES, CODEX_PRICES, as_int, claude_price_for_model, claude_value,
-    codex_estimated_cost, codex_price_for_model, codex_usage_delta, codex_usage_totals,
+    codex_estimated_cost, codex_price_for_model, codex_usage_delta, codex_sample,
 )
 
 HOME = Path.home()
 CLAUDE_PROJECTS = HOME / ".claude" / "projects"
 CODEX_SESSIONS = HOME / ".codex" / "sessions"
 # Keep the old JSON cache untouched. A custom non-SQLite path still uses JSON.
-_CACHE_ROOT = Path(gettempdir()) if os.name == "nt" else HOME / ".cache"
+_CACHE_ROOT = Path(tempfile.gettempdir()) if os.name == "nt" else HOME / ".cache"
 DEFAULT_CACHE_PATH = _CACHE_ROOT / "ai-usage" / "summaries.sqlite3"
 
-CACHE_VERSION = 1
+CACHE_VERSION = 2
 PREFIX_CHECK_BYTES = 512
 BOUNDARY_CHECK_BYTES = 256
 RECENT_EVENT_RETENTION_DAYS = 8
@@ -49,7 +53,7 @@ def family(model: str) -> str:
     return claude_price_for_model(model)[0]
 
 
-def parse_ts(s: str) -> datetime | None:
+def parse_ts(s: str, *, local_time: bool = False) -> datetime | None:
     if not isinstance(s, str) or not s:
         return None
     try:
@@ -58,7 +62,7 @@ def parse_ts(s: str) -> datetime | None:
         _ = local.timestamp()
     except (ValueError, OSError, OverflowError):
         return None
-    return dt if dt.tzinfo is not None else local
+    return local if local_time or dt.tzinfo is None else dt
 
 
 def iter_jsonl(path: Path) -> Iterable[dict]:
@@ -70,7 +74,7 @@ def iter_jsonl(path: Path) -> Iterable[dict]:
                     continue
                 try:
                     rec = json.loads(line)
-                except json.JSONDecodeError:
+                except (ValueError, RecursionError):
                     continue
                 if isinstance(rec, dict):
                     yield rec
@@ -86,12 +90,20 @@ def _has_non_finite_number(d: dict, keys: tuple[str, ...]) -> bool:
     return False
 
 
+def _claude_count(value) -> int:
+    """Keep usable fields even in partially damaged records."""
+    count = as_int(value)
+    return count if 0 <= count < 2**63 else 0
+
+
 def _is_nonneg_int(v) -> bool:
     return isinstance(v, int) and not isinstance(v, bool) and v >= 0
 
 
 def _is_finite_num(v) -> bool:
-    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+    if type(v) is int:
+        return abs(v) < 2**63
+    return type(v) is float and math.isfinite(v)
 
 
 def _prices_signature() -> str:
@@ -208,67 +220,37 @@ def _iter_records_from_fh(
     start_offset: int,
     needles: tuple[bytes, ...],
     stats: dict,
-) -> tuple[list[dict], int]:
-    """Read JSONL records starting at byte offset `start_offset`.
-
-    Complete newline-terminated lines that cannot contain any target token are
-    skipped before UTF-8 decode / JSON parse. Incomplete trailing lines (no
-    newline and invalid JSON) leave the returned offset at the line start so
-    subsequent polls resume cleanly once the writer finishes flushing.
-    """
+) -> Iterable[dict]:
+    """Stream relevant JSONL objects. At EOF tell() is the next safe read offset."""
     fh.seek(start_offset)
-    new_offset = start_offset
-    records: list[dict] = []
-
-    while True:
-        line_start = fh.tell()
-        raw = fh.readline()
-        if not raw:
-            break
+    while raw := fh.readline():
         stats["bytes_read"] += len(raw)
         stats["lines_scanned"] += 1
-        ends_with_nl = raw.endswith(b"\n")
-        stripped = raw.strip()
-        if not stripped:
-            new_offset = fh.tell()
+        complete = raw.endswith(b"\n")
+        if not raw.strip():
             continue
 
-        if ends_with_nl:
-            new_offset = fh.tell()
-            if needles and not any(n in stripped for n in needles):
-                continue
-            stats["lines_json_parsed"] += 1
-            try:
-                rec = json.loads(stripped.decode("utf-8", errors="replace"))
-            except json.JSONDecodeError:
-                stats["malformed_lines"] += 1
-                continue
-            if isinstance(rec, dict):
-                records.append(rec)
-            else:
-                stats["malformed_lines"] += 1
-        else:
-            # Final line without newline: attempt parse before advancing offset
-            # so a partial concurrent write isn't skipped permanently.
-            stats["lines_json_parsed"] += 1
-            try:
-                rec = json.loads(stripped.decode("utf-8", errors="replace"))
-            except json.JSONDecodeError:
-                stats["malformed_lines"] += 1
-                new_offset = line_start
+        matches = not needles or any(needle in raw for needle in needles)
+        if complete and not matches:
+            continue
+        # Even if no key is present yet, parse an unterminated line before
+        # advancing. A later append may complete the key as well as its value.
+        stats["lines_json_parsed"] += 1
+        try:
+            record = json.loads(raw.decode("utf-8", errors="replace"))
+        except (ValueError, RecursionError):
+            stats["malformed_lines"] += 1
+            if not complete:
+                fh.seek(-len(raw), os.SEEK_CUR)
                 break
-            new_offset = fh.tell()
-            if isinstance(rec, dict):
-                if not needles or any(n in stripped for n in needles):
-                    records.append(rec)
-            else:
-                stats["malformed_lines"] += 1
-
-    return records, new_offset
+            continue
+        if not isinstance(record, dict):
+            stats["malformed_lines"] += 1
+        elif matches:
+            yield record
 
 
 # ---------- Claude helpers ----------
-
 def _claude_project_short(path_str: str) -> str:
     parent_name = Path(path_str).parent.name
     project_name = parent_name.replace("C--", "C:/").replace("-", "/")
@@ -355,28 +337,25 @@ def _apply_claude_record(
     if not isinstance(usage, dict) or not usage:
         return
 
-    ts = parse_ts(rec.get("timestamp"))
-    if not ts:
+    local = parse_ts(rec.get("timestamp"), local_time=True)
+    if not local:
         return
 
     msg_id = msg.get("id")
     if isinstance(msg_id, str) and msg_id:
-        if external_seen_ids is not None:
-            if msg_id in external_seen_ids:
-                return
-            external_seen_ids.add(msg_id)
+        if external_seen_ids is not None and msg_id in external_seen_ids:
+            return
         if msg_id in state["msg_ids"]:
             return
         state["msg_ids"].add(msg_id)
 
-    local = ts.astimezone()
-    day = local.strftime("%Y-%m-%d")
-    epoch = ts.timestamp()
+    day = local.date().isoformat()
+    epoch = local.timestamp()
 
-    inp = as_int(usage.get("input_tokens"))
-    out = as_int(usage.get("output_tokens"))
-    cw  = as_int(usage.get("cache_creation_input_tokens"))
-    cr  = as_int(usage.get("cache_read_input_tokens"))
+    inp = _claude_count(usage.get("input_tokens"))
+    out = _claude_count(usage.get("output_tokens"))
+    cw  = _claude_count(usage.get("cache_creation_input_tokens"))
+    cr  = _claude_count(usage.get("cache_read_input_tokens"))
     tok = inp + out + cw + cr
 
     fam, estimate = claude_value(msg.get("model"), inp, out, cw, cr, usage.get("cache_creation"))
@@ -447,48 +426,6 @@ def _finalise_totals(t: dict) -> dict:
 
 # ---------- Codex helpers ----------
 
-def merge_codex_rate_limits(candidates: list[tuple[datetime, dict]]) -> tuple[dict | None, datetime | None]:
-    if not candidates:
-        return None, None
-
-    latest_ts, latest_rate = max(candidates, key=lambda item: item[0])
-    merged = dict(latest_rate)
-
-    for bucket in ("primary", "secondary"):
-        bucket_candidates = [
-            (ts, rate, rate.get(bucket))
-            for ts, rate in candidates
-            if isinstance(rate.get(bucket), dict)
-        ]
-        if not bucket_candidates:
-            continue
-
-        bucket_ts, _bucket_rate, latest_bucket = max(bucket_candidates, key=lambda item: item[0])
-        reset_at = latest_bucket.get("resets_at")
-        same_window = [
-            b for _ts, _rate, b in bucket_candidates
-            if b.get("resets_at") == reset_at
-        ]
-
-        out = dict(latest_bucket)
-        used_vals = []
-        for b in same_window:
-            try:
-                val = float(b.get("used_percent") or 0)
-                if math.isfinite(val):
-                    used_vals.append(val)
-            except (TypeError, ValueError):
-                pass
-        if used_vals:
-            out["used_percent"] = max(used_vals)
-        merged[bucket] = out
-
-        if bucket_ts > latest_ts:
-            latest_ts = bucket_ts
-
-    return merged, latest_ts
-
-
 def _empty_codex_file_state() -> dict:
     return {
         "size": 0,
@@ -510,7 +447,7 @@ def _empty_codex_file_state() -> dict:
         "session_model": None,
         "last_pricing_model": None,
         "last_plan": None,
-        "rate_buckets": {},
+        "limits": empty_limits(),
     }
 
 
@@ -532,66 +469,11 @@ def _clone_codex_state(st: dict) -> dict:
         "session_model": st["session_model"],
         "last_pricing_model": st["last_pricing_model"],
         "last_plan": st["last_plan"],
-        "rate_buckets": {
-            k: [
-                v[0],
-                {
-                    bk: (dict(bv) if isinstance(bv, dict) else bv)
-                    for bk, bv in v[1].items()
-                },
-            ]
-            for k, v in st["rate_buckets"].items()
+        "limits": {
+            "latest": dict(st["limits"]["latest"]),
+            "peaks": dict(st["limits"]["peaks"]),
         },
     }
-
-
-def _record_codex_rate_limit(state: dict, ts_epoch: float, rl: dict) -> None:
-    p = rl.get("primary") if isinstance(rl.get("primary"), dict) else None
-    s = rl.get("secondary") if isinstance(rl.get("secondary"), dict) else None
-    p_key = p.get("resets_at") if p is not None else "__none__"
-    s_key = s.get("resets_at") if s is not None else "__none__"
-    key = f"{p_key}|{s_key}"
-
-    prev = state["rate_buckets"].get(key)
-    if prev is None:
-        copied = dict(rl)
-        if p is not None:
-            copied["primary"] = dict(p)
-        if s is not None:
-            copied["secondary"] = dict(s)
-        state["rate_buckets"][key] = [ts_epoch, copied]
-        return
-
-    prev_ts, prev_rl = prev
-    if ts_epoch >= prev_ts:
-        best_ts = ts_epoch
-        merged = dict(rl)
-    else:
-        best_ts = prev_ts
-        merged = dict(prev_rl)
-
-    for bname in ("primary", "secondary"):
-        b_prev = prev_rl.get(bname) if isinstance(prev_rl.get(bname), dict) else None
-        b_new = rl.get(bname) if isinstance(rl.get(bname), dict) else None
-        if b_prev is not None and b_new is not None:
-            out_b = dict(b_new if ts_epoch >= prev_ts else b_prev)
-            vals = []
-            for cand in (b_prev, b_new):
-                try:
-                    val = float(cand.get("used_percent") or 0)
-                    if math.isfinite(val):
-                        vals.append(val)
-                except (TypeError, ValueError):
-                    pass
-            if vals:
-                out_b["used_percent"] = max(vals)
-            merged[bname] = out_b
-        elif b_new is not None:
-            merged[bname] = dict(b_new)
-        elif b_prev is not None:
-            merged[bname] = dict(b_prev)
-
-    state["rate_buckets"][key] = [best_ts, merged]
 
 
 def _apply_codex_record(
@@ -616,32 +498,28 @@ def _apply_codex_record(
         if not isinstance(info, dict):
             info = {}
         ttu = info.get("total_token_usage")
-        if isinstance(ttu, dict) and _has_non_finite_number(
-            ttu, ("input_tokens", "output_tokens", "reasoning_output_tokens", "cached_input_tokens", "total_tokens")
-        ):
-            if stats is not None:
-                stats["malformed_lines"] += 1
-            return
-        ts = parse_ts(rec.get("timestamp")) or fallback_now
+        ts = parse_ts(rec.get("timestamp"), local_time=True) or fallback_now.astimezone()
         rl = payload.get("rate_limits")
         if isinstance(rl, dict) and rl:
-            _record_codex_rate_limit(state, ts.timestamp(), rl)
+            record_limit(state["limits"], ts.timestamp(), rl)
             plan = rl.get("plan_type")
             if isinstance(plan, str) and plan:
                 state["last_plan"] = plan
 
         # Some notifications refresh limits without a usage sample. Such an
         # event must not turn the next cumulative total into a fresh session.
-        if not isinstance(ttu, dict) or not ("input_tokens" in ttu and "output_tokens" in ttu):
+        current_usage = codex_sample(ttu)
+        if current_usage is None:
+            if ttu is not None and stats is not None:
+                stats["malformed_lines"] += 1
             return
-        current_usage = codex_usage_totals(ttu)
         delta = codex_usage_delta(current_usage, state["previous_usage"])
         state["previous_usage"] = current_usage
 
         price_model, price = codex_price_for_model(state["session_model"])
         cost = codex_estimated_cost(delta, price)
 
-        day = ts.astimezone().strftime("%Y-%m-%d")
+        day = ts.date().isoformat()
         b = state["by_day"].get(day)
         if b is None:
             b = {
@@ -862,20 +740,29 @@ def _deserialize_codex_state(raw: dict) -> dict | None:
         if not _is_finite_num(mb.get("cost")):
             return None
 
-    rate_buckets = raw.get("rate_buckets")
-    if not isinstance(rate_buckets, dict):
+    if not valid_limits(raw.get("limits")):
         return None
-    for rk, rv in rate_buckets.items():
-        if not (isinstance(rk, str) and isinstance(rv, list) and len(rv) == 2 and _is_finite_num(rv[0]) and isinstance(rv[1], dict)):
-            return None
-        try:
-            datetime.fromtimestamp(rv[0], tz=timezone.utc)
-        except (OSError, OverflowError, ValueError):
-            return None
 
     st = dict(raw)
     st["session_days"] = set(session_days)
     return st
+
+
+def _plan_path(explicit: Path | None) -> Path:
+    return explicit if explicit is not None else Path(tempfile.gettempdir()) / "claude_ratelimits.json"
+
+
+def _load_plan(path: Path) -> dict | None:
+    """Read the four display fields only. Retry partial writes on the next poll."""
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError):
+        return None
+    if not isinstance(raw, dict):
+        return None
+    prefix = "anthropic-ratelimit-unified-"
+    fields = ("5h-utilization", "7d-utilization", "5h-reset", "7d-reset")
+    return {name: raw[prefix + name] for name in fields if prefix + name in raw}
 
 
 class UsageCollector:
@@ -1116,9 +1003,9 @@ class UsageCollector:
                         prev_phash = ""
                         was_incremental = False
 
-                    records, new_offset = _iter_records_from_fh(fh, start_offset, _CLAUDE_NEEDLES, stats)
-                    for rec in records:
+                    for rec in _iter_records_from_fh(fh, start_offset, _CLAUDE_NEEDLES, stats):
                         _apply_claude_record(rec, state, recent_keep_cut, stats=stats)
+                    new_offset = fh.tell()
 
                     p_len, p_hash, b_len, b_hash = _compute_fingerprints(
                         fh, new_offset, prev_offset, prev_plen, prev_phash, stats,
@@ -1208,16 +1095,16 @@ class UsageCollector:
                 file_ids: set[str] = st["msg_ids"]
                 if file_ids and not file_ids.isdisjoint(global_seen_ids):
                     dedup_state = _empty_claude_file_state(path_str)
-                    trial_seen = set(global_seen_ids)
                     try:
                         with open(path_str, "rb") as fh:
-                            records, _ = _iter_records_from_fh(fh, 0, _CLAUDE_NEEDLES, stats)
-                        for rec in records:
-                            _apply_claude_record(
-                                rec, dedup_state, recent_keep_cut,
-                                external_seen_ids=trial_seen, stats=stats,
-                            )
-                        global_seen_ids = trial_seen
+                            for rec in _iter_records_from_fh(fh, 0, _CLAUDE_NEEDLES, stats):
+                                _apply_claude_record(
+                                    rec, dedup_state, recent_keep_cut,
+                                    external_seen_ids=global_seen_ids, stats=stats,
+                                )
+                        # Do not copy every ID accumulated so far for each overlapping file.
+                        # A failed read leaves the shared set untouched.
+                        global_seen_ids.update(dedup_state["msg_ids"])
                         new_dedup_cache[path_str] = dedup_state
                         src = dedup_state
                     except OSError:
@@ -1225,6 +1112,7 @@ class UsageCollector:
                         fallback = self._claude_dedup_cache.get(path_str)
                         if fallback is not None:
                             new_dedup_cache[path_str] = fallback
+                            global_seen_ids.update(fallback["msg_ids"])
                             src = fallback
                         else:
                             continue
@@ -1382,9 +1270,9 @@ class UsageCollector:
                         prev_phash = ""
                         was_incremental = False
 
-                    records, new_offset = _iter_records_from_fh(fh, start_offset, _CODEX_NEEDLES, stats)
-                    for rec in records:
+                    for rec in _iter_records_from_fh(fh, start_offset, _CODEX_NEEDLES, stats):
                         _apply_codex_record(rec, state, fallback_now, stats=stats)
+                    new_offset = fh.tell()
 
                     p_len, p_hash, b_len, b_hash = _compute_fingerprints(
                         fh, new_offset, prev_offset, prev_plen, prev_phash, stats,
@@ -1432,7 +1320,7 @@ class UsageCollector:
             "input": 0, "output": 0, "reasoning": 0, "cached": 0, "tokens": 0, "unpriced_tokens": 0,
             "cost": 0.0, "messages": 0,
         })
-        rate_candidates: list[tuple[datetime, dict]] = []
+        rate_summaries = []
 
         for path_str in sorted(self._codex_files):
             st = self._codex_files[path_str]
@@ -1460,10 +1348,10 @@ class UsageCollector:
             if st["session_has_usage"] and st["session_model"]:
                 totals["model"] = st["session_model"]
 
-            for ts_ep, rl in st["rate_buckets"].values():
-                rate_candidates.append((datetime.fromtimestamp(ts_ep, tz=timezone.utc), rl))
+            if st["limits"]["latest"]:
+                rate_summaries.append(st["limits"])
 
-        latest_rate, latest_rate_at = merge_codex_rate_limits(rate_candidates)
+        latest_rate, latest_rate_at = merge_limits(rate_summaries)
         if latest_rate:
             totals["plan"] = latest_rate.get("plan_type") or totals["plan"]
 
@@ -1500,11 +1388,7 @@ class UsageCollector:
         return self._aggregate_codex(found)
 
     def _read_ratelimit_plan(self) -> dict:
-        cache = (
-            self._ratelimit_cache_path
-            if self._ratelimit_cache_path is not None
-            else Path(gettempdir()) / "claude_ratelimits.json"
-        )
+        cache = _plan_path(self._ratelimit_cache_path)
         try:
             st = cache.stat()
         except OSError:
@@ -1514,20 +1398,11 @@ class UsageCollector:
         sig = (st.st_size, st.st_mtime_ns)
         if self._rl_stat == sig:
             return dict(self._rl_plan)
-        plan: dict = {}
-        try:
-            d = json.loads(cache.read_text(encoding="utf-8"))
-            if isinstance(d, dict):
-                for k in (
-                    "anthropic-ratelimit-unified-5h-utilization",
-                    "anthropic-ratelimit-unified-7d-utilization",
-                    "anthropic-ratelimit-unified-5h-reset",
-                    "anthropic-ratelimit-unified-7d-reset",
-                ):
-                    if k in d:
-                        plan[k.replace("anthropic-ratelimit-unified-", "")] = d[k]
-        except Exception:
-            plan = {}
+        plan = _load_plan(cache)
+        if plan is None:
+            self._rl_stat = None
+            self._rl_plan = {}
+            return {}
         self._rl_stat = sig
         self._rl_plan = plan
         return dict(plan)
@@ -1609,30 +1484,36 @@ def claude_window_tokens(hours: float, now: datetime | None = None) -> int:
         return 0
     stats = {"bytes_read": 0, "lines_scanned": 0, "lines_json_parsed": 0, "malformed_lines": 0}
     for path_str, _size, _mtime_ns in _iter_matching_files(CLAUDE_PROJECTS, suffix=".jsonl"):
+        file_ids: set[str] = set()
+        file_tokens = 0
         try:
             with open(path_str, "rb") as fh:
-                records, _ = _iter_records_from_fh(fh, 0, (b'"usage"',), stats)
+                for rec in _iter_records_from_fh(fh, 0, (b'"usage"',), stats):
+                    msg = rec.get("message")
+                    usage = msg.get("usage") if isinstance(msg, dict) else None
+                    if not isinstance(usage, dict) or not usage:
+                        continue
+                    if _has_non_finite_number(usage, (
+                        "input_tokens", "output_tokens", "cache_creation_input_tokens",
+                        "cache_read_input_tokens",
+                    )):
+                        continue
+                    ts = parse_ts(rec.get("timestamp"))
+                    if not ts or ts < cut:
+                        continue
+                    mid = msg.get("id")
+                    if isinstance(mid, str) and mid:
+                        if mid in seen_ids or mid in file_ids:
+                            continue
+                        file_ids.add(mid)
+                    file_tokens += (_claude_count(usage.get("input_tokens"))
+                                    + _claude_count(usage.get("output_tokens"))
+                                    + _claude_count(usage.get("cache_creation_input_tokens"))
+                                    + _claude_count(usage.get("cache_read_input_tokens")))
         except OSError:
             continue
-        for rec in records:
-            msg = rec.get("message")
-            if not isinstance(msg, dict):
-                continue
-            usage = msg.get("usage")
-            if not isinstance(usage, dict) or not usage:
-                continue
-            ts = parse_ts(rec.get("timestamp"))
-            if not ts or ts.astimezone() < cut:
-                continue
-            mid = msg.get("id")
-            if isinstance(mid, str) and mid:
-                if mid in seen_ids:
-                    continue
-                seen_ids.add(mid)
-            total += (as_int(usage.get("input_tokens"))
-                      + as_int(usage.get("output_tokens"))
-                      + as_int(usage.get("cache_creation_input_tokens"))
-                      + as_int(usage.get("cache_read_input_tokens")))
+        total += file_tokens
+        seen_ids.update(file_ids)
     return total
 
 
@@ -1669,20 +1550,7 @@ def build_view(
 
     # Plan-aware %s from probe_claude.py (cached). Best-effort.
     if claude_plan is None:
-        claude_plan = {}
-        try:
-            cache = ratelimit_cache_path if ratelimit_cache_path is not None else (Path(gettempdir()) / "claude_ratelimits.json")
-            if cache.exists():
-                d = json.loads(cache.read_text(encoding="utf-8"))
-                if isinstance(d, dict):
-                    for k in ("anthropic-ratelimit-unified-5h-utilization",
-                              "anthropic-ratelimit-unified-7d-utilization",
-                              "anthropic-ratelimit-unified-5h-reset",
-                              "anthropic-ratelimit-unified-7d-reset"):
-                        if k in d:
-                            claude_plan[k.replace("anthropic-ratelimit-unified-", "")] = d[k]
-        except Exception:
-            pass
+        claude_plan = _load_plan(_plan_path(ratelimit_cache_path)) or {}
 
     # Per-day richer rows for the dashboard tables.
     daily_table = []

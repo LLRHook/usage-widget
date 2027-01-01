@@ -142,6 +142,26 @@ def codex_usage_totals(total_usage: dict) -> dict:
     }
 
 
+def codex_sample(raw) -> dict | None:
+    """Keep only real counter updates. A missing side is zero only if the total proves it."""
+    if not isinstance(raw, dict):
+        return None
+    for key in ("input_tokens", "output_tokens", "reasoning_output_tokens",
+                "cached_input_tokens", "total_tokens"):
+        if key in raw and (type(raw[key]) is not int or not 0 <= raw[key] < 2**63):
+            return None
+    if "input_tokens" not in raw or "output_tokens" not in raw:
+        if "input_tokens" not in raw and "output_tokens" not in raw:
+            return None
+        if raw.get("total_tokens") != raw.get("input_tokens", raw.get("output_tokens")):
+            return None
+    if raw.get("cached_input_tokens", 0) > raw.get("input_tokens", 0):
+        return None
+    if raw.get("reasoning_output_tokens", 0) > raw.get("output_tokens", 0):
+        return None
+    return codex_usage_totals(raw)
+
+
 def codex_usage_delta(current: dict, previous: dict | None) -> dict:
     if previous is None:
         return dict(current)

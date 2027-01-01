@@ -12,14 +12,13 @@ from typing import Iterable
 
 from usage_math import (
     CODEX_PRICES, claude_value,
-    codex_estimated_cost, codex_usage_delta, codex_usage_totals,
+    codex_estimated_cost, codex_usage_delta, codex_sample,
 )
 
 # A stream represents one file. Date conversion happens at the input boundary.
 Row = tuple[date | None, dict]
 BASE = ("input_tokens", "output_tokens")
 CLAUDE = BASE + ("cache_creation_input_tokens", "cache_read_input_tokens")
-CODEX = BASE + ("cached_input_tokens", "reasoning_output_tokens", "total_tokens")
 
 
 def _valid(usage, keys) -> bool:
@@ -29,7 +28,7 @@ def _valid(usage, keys) -> bool:
         value = usage.get(key, 0)
         if type(value) is not int or not 0 <= value < 2**63:
             return False
-    return keys != CODEX or usage.get("cached_input_tokens", 0) <= usage["input_tokens"]
+    return True
 
 
 def _text(value) -> str:
@@ -71,11 +70,11 @@ def _usage_for_day(day: date, rows: Iterable[Row], seen: set[str]):
             usage = info.get("total_token_usage") if isinstance(info, dict) else None
             if usage is None and isinstance(payload.get("rate_limits"), dict):
                 continue
-            if when is None or not _valid(usage, CODEX):
+            current = codex_sample(usage)
+            if when is None or current is None:
                 yield None
                 continue
             # Advance even before midnight so only the day's increase is counted.
-            current = codex_usage_totals(usage)
             delta = codex_usage_delta(current, previous)
             previous = current
             if when == day and (delta["input"] or delta["output"]):
