@@ -21,6 +21,23 @@ Each icon shows percentage left. Clicking any icon opens the native stats dashbo
 
 ![Tray demo](docs/media/tray-demo.gif)
 
+## Try a daily summary offline
+
+From the checkout, run this command with Python 3.11+ to try the [fictional fixtures](examples/daily). It needs only the standard library. It prints one JSON report and exits without starting the tray, checking accounts, using the network, or reading the widget's caches.
+
+```powershell
+py -3 -B .\daily_summary.py --date 2026-12-31 --fixture-dir .\examples\daily
+```
+
+The example counts **6,500 tokens** across one Claude message and one Codex session. The **estimated API value** is **$0.01195** using the widget's bundled rates. `actual_billed_usd` is always `null` because usage alone cannot establish a charge. If a model has no matching rate, `estimated_api_value_usd` is also `null`. Check `unpriced_usage_records` for the count. The report omits paths, identifiers, model names, prompts and raw events.
+
+Both arguments are required. Use a dedicated local folder containing **only sanitized fixtures**. The command reads UTF-8 `.jsonl` files directly in that folder, skips subfolders and rejects links, profile log directories and paths containing `..`. A missing or empty directory returns exit code 2. A valid file with no activity on the selected date yields zero counts.
+
+- Use ISO timestamps. Offsets convert to the computer's local calendar day. Timestamps without offsets use local wall time.
+- Follow [the Claude example](examples/daily/claude.jsonl) for assistant messages. The first valid occurrence of each message ID wins across files in filename order. Input includes cache reads and writes.
+- Follow [the Codex example](examples/daily/codex.jsonl) for one chronological session per file. Include the model context and any preceding counter snapshot, even from the previous day. The first snapshot counts from zero. Later snapshots count increases or restart from a reset value. Cached input and reasoning output already belong to their respective totals.
+- Supply nonnegative integer input and output counts. `invalid_rows_in_files` counts malformed rows and invalid usage entries across the supplied files. Only valid usage contributes to the selected day.
+
 ## Install
 
 Use Python 3.11+ on Windows.
