@@ -25,6 +25,7 @@ from typing import Callable
 import customtkinter as ctk
 
 import widget
+from pace import measured_percent, reset_label
 
 HERE      = Path(__file__).resolve().parent
 WIDGET_PY = HERE / "widget.py"
@@ -91,18 +92,7 @@ def fmt_money(n):
 
 
 def fmt_resets_in(unix_sec) -> str:
-    if not unix_sec:
-        return ""
-    try:
-        delta = float(unix_sec) - time.time()
-    except (TypeError, ValueError):
-        return ""
-    if delta <= 0:
-        return "resets now"
-    m = int(delta / 60)
-    if m < 60:  return f"resets in {m}m"
-    if m < 60*24: return f"resets in {m//60}h"
-    return f"resets in {m//60//24}d"
+    return reset_label(unix_sec, time.time())
 
 
 def _get_default_collector() -> widget.UsageCollector:
@@ -295,7 +285,8 @@ class Gauge(ctk.CTkFrame):
         self._reset.pack(fill="x", pady=(4, 0))
 
     def set_value(self, used_pct: float | None, reset_unix=None):
-        reset_txt = fmt_resets_in(reset_unix) if used_pct is not None else ""
+        used_pct = measured_percent(used_pct)
+        reset_txt = reset_label(reset_unix, time.time(), used_pct) if used_pct is not None else ""
         key = (None if used_pct is None else round(float(used_pct), 2), reset_txt)
         if self._last_key == key:
             return
@@ -439,7 +430,7 @@ class Heatmap(tk.Canvas):
 
 
 class ModelDonut(tk.Canvas):
-    """Three-segment donut for Opus/Sonnet/Haiku."""
+    """Token share by model family, including unpriced records."""
     def __init__(self, master, size=140):
         super().__init__(master, bg=BG_PANEL, width=size, height=size,
                          highlightthickness=0, bd=0)
@@ -456,8 +447,11 @@ class ModelDonut(tk.Canvas):
         start = 90  # 12 o'clock
         for sl in slices:
             extent = -(sl["value"] / total) * 360
-            self.create_arc(x0, y0, x1, y1, start=start, extent=extent,
-                            style="arc", outline=sl["color"], width=14)
+            if extent == -360:
+                self.create_oval(x0, y0, x1, y1, outline=sl["color"], width=14)
+            elif extent:
+                self.create_arc(x0, y0, x1, y1, start=start, extent=extent,
+                                style="arc", outline=sl["color"], width=14)
             start += extent
         # inner hole — already an arc with width so transparent middle is natural
         self.create_text(s/2, s/2 - 6, text=centre_label, fill=TEXT,
@@ -511,6 +505,10 @@ class Dashboard(ctk.CTk):
                                     fg_color="#262630", hover_color="#34343f",
                                     text_color=TEXT)
         refresh_btn.pack(side="right")
+        plan_btn = ctk.CTkButton(header, text="Plan a session", width=132, height=32,
+                                 corner_radius=999, command=self._open_plan,
+                                 fg_color="#262630", hover_color="#34343f", text_color=TEXT)
+        plan_btn.pack(side="right", padx=8)
 
         # --- Scrollable body ---
         body = ctk.CTkScrollableFrame(self, fg_color="transparent")
@@ -537,7 +535,7 @@ class Dashboard(ctk.CTk):
         for i in range(3):
             snap.grid_columnconfigure(i, weight=1, uniform="s")
         self._tok    = StatCard(snap, "Claude tokens today"); self._tok.grid(row=0, column=0, padx=4, pady=(0, 8), sticky="nsew")
-        self._cost   = StatCard(snap, "Claude API value today"); self._cost.grid(row=0, column=1, padx=4, pady=(0, 8), sticky="nsew")
+        self._cost   = StatCard(snap, "Claude Standard estimate"); self._cost.grid(row=0, column=1, padx=4, pady=(0, 8), sticky="nsew")
         self._codex_tok = StatCard(snap, "Codex tokens today"); self._codex_tok.grid(row=0, column=2, padx=4, pady=(0, 8), sticky="nsew")
         self._codex_cost = StatCard(snap, "Codex Standard estimate"); self._codex_cost.grid(row=1, column=0, padx=4, sticky="nsew")
         self._cache  = StatCard(snap, "Cache hit ratio"); self._cache.grid(row=1, column=1, padx=4, sticky="nsew")
@@ -605,6 +603,14 @@ class Dashboard(ctk.CTk):
     def _schedule_refresh(self):
         self._coordinator.request_refresh()
 
+    def _open_plan(self):
+        # Start with the same example for everyone. No usage data in the URL.
+        import webbrowser
+
+        page = HERE / "pace.html"
+        if not page.is_file() or not webbrowser.open(page.as_uri()):
+            self._gen.configure(text="Open pace.html from the dashboard folder.")
+
     def _user_refresh(self):
         if self._coordinator.request_refresh():
             self._gen.configure(text="refreshing...")
@@ -623,18 +629,14 @@ class Dashboard(ctk.CTk):
         codex = d.get("codex", {}) or {}
         rl    = codex.get("rate_limits") or {}
 
-        def util(key):
-            v = plan.get(key)
-            if v is None: return None
-            try: return float(v) * 100
-            except (TypeError, ValueError): return None
-
-        self._g_c5h.set_value(util("5h-utilization"), plan.get("5h-reset"))
-        self._g_c7d.set_value(util("7d-utilization"), plan.get("7d-reset"))
-        self._g_x5h.set_value(float((rl.get("primary")   or {}).get("used_percent", 0) or 0),
-                              (rl.get("primary")   or {}).get("resets_at"))
-        self._g_x7d.set_value(float((rl.get("secondary") or {}).get("used_percent", 0) or 0),
-                              (rl.get("secondary") or {}).get("resets_at"))
+        for key, gauge in (("5h", self._g_c5h), ("7d", self._g_c7d)):
+            gauge.set_value(measured_percent(plan.get(key + "-utilization"), fraction=True),
+                            plan.get(key + "-reset"))
+        for key, gauge in (("primary", self._g_x5h), ("secondary", self._g_x7d)):
+            bucket = rl.get(key)
+            if not isinstance(bucket, dict):
+                bucket = {}
+            gauge.set_value(bucket.get("used_percent"), bucket.get("resets_at"))
 
         c = d.get("claude", {}) or {}
         today = c.get("today", {}) or {}
@@ -642,8 +644,10 @@ class Dashboard(ctk.CTk):
 
         self._tok.set(fmt_num(today.get("tokens", 0)),
                       f"{int(today.get('messages', 0) or 0):,} messages")
-        self._cost.set(fmt_money(today.get("cost", 0)),
-                       f"7d: {fmt_money(c.get('week_cost', 0))}")
+        missing = c.get("week_unpriced_tokens", 0)
+        detail = (f"7d · {fmt_num(missing)} tokens without rates" if missing
+                  else f"7d · {fmt_money(c.get('week_cost', 0))} estimated")
+        self._cost.set(widget.api_value_label(today), detail)
         codex_today = codex.get("today", {}) or {}
         self._codex_tok.set(fmt_num(codex_today.get("tokens", 0)),
                             f"{int(codex_today.get('sessions', 0) or 0):,} sessions")
@@ -656,40 +660,48 @@ class Dashboard(ctk.CTk):
 
         total_input = (totals.get("input", 0) + totals.get("cache_w", 0) + totals.get("cache_r", 0))
         ratio = (totals.get("cache_r", 0) / total_input * 100) if total_input else 0
-        savings = totals.get("cache_r", 0) * 0.0000135
-        self._cache.set(f"{ratio:.0f}%", f"≈ {fmt_money(savings)} saved via cache reads")
+        self._cache.set(f"{ratio:.0f}%", f"{fmt_num(totals.get('cache_r', 0))} cached input tokens")
 
         burn = c.get("burn", {}) or {}
+        burn_label = widget.api_value_label({
+            "tokens": burn.get("tokens_last_60min", 0),
+            "cost": burn.get("cost_last_60min", 0),
+            "unpriced_tokens": burn.get("unpriced_tokens", 0),
+        })
         self._burn.set(f"{fmt_num(burn.get('tokens_last_60min', 0))} tk/h",
-                       f"{fmt_money(burn.get('cost_last_60min', 0))} in the last hour")
+                       f"{burn_label} · last hour")
 
         # Model donut + legend (only rebuild when values change)
         by_model = c.get("by_model", {}) or {}
-        order = [k for k in ("opus", "sonnet", "haiku") if k in by_model]
+        order = [k for k in ("opus", "sonnet", "haiku", "fable", "other") if k in by_model]
         slices, legend_rows = [], []
-        colors = {"opus": ACCENT_CLAUDE, "sonnet": ACCENT_PURPLE, "haiku": ACCENT_BLUE}
-        total_cost = 0
+        colors = {"opus": ACCENT_CLAUDE, "sonnet": ACCENT_PURPLE, "haiku": ACCENT_BLUE,
+                  "fable": "#f4d47a", "other": MUTED}
+        total_cost = total_tokens = missing = 0
         for k in order:
             m = by_model[k]
             tok = (m.get("input",0)+m.get("output",0)+m.get("cache_w",0)+m.get("cache_r",0))
             cost = m.get("cost", 0)
             total_cost += cost
+            total_tokens += tok
+            missing += m.get("unpriced_tokens", 0)
             slices.append({"value": tok, "color": colors[k], "name": k, "cost": cost, "tok": tok})
-            legend_rows.append((k, colors[k], tok, round(float(cost), 4)))
+            legend_rows.append((k, colors[k], tok, widget.api_value_label({**m, "tokens": tok})))
 
-        donut_key = (legend_rows, round(float(total_cost), 4))
+        centre = widget.api_value_label({"cost": total_cost, "tokens": total_tokens, "unpriced_tokens": missing})
+        donut_key = (legend_rows, centre)
         if self._diff.needs_render("claude_donut", donut_key):
-            self._donut.render(slices, fmt_money(total_cost))
+            self._donut.render(slices, centre)
             for child in self._legend.winfo_children():
                 child.destroy()
-            for name, col, tok, cost in legend_rows:
+            for name, col, tok, label in legend_rows:
                 row = ctk.CTkFrame(self._legend, fg_color="transparent")
                 row.pack(fill="x", pady=3)
                 swatch = ctk.CTkFrame(row, fg_color=col, width=10, height=10, corner_radius=3)
                 swatch.pack(side="left")
                 ctk.CTkLabel(row, text=" " + name.capitalize(), font=("Segoe UI", 11),
                              text_color=TEXT, anchor="w").pack(side="left", padx=(6, 0))
-                ctk.CTkLabel(row, text=f"{fmt_num(tok)} · {fmt_money(cost)}",
+                ctk.CTkLabel(row, text=f"{fmt_num(tok)} · {label}",
                              font=("Segoe UI", 10), text_color=MUTED, anchor="e").pack(side="right")
             self._diff.mark_rendered("claude_donut", donut_key)
 
@@ -731,14 +743,14 @@ class Dashboard(ctk.CTk):
             today_label,
             tuple(
                 (r.get("date", ""), r.get("tokens", 0), r.get("input", 0), r.get("output", 0),
-                 r.get("cache_r", 0), round(float(r.get("cost", 0) or 0), 4), r.get("messages", 0))
+                 r.get("cache_r", 0), widget.api_value_label(r), r.get("messages", 0))
                 for r in claude_daily
             ),
         )
         if self._diff.needs_render("claude_daily", claude_daily_key):
             for child in self._table.winfo_children():
                 child.destroy()
-            cols = ("Date", "Tokens", "Input", "Output", "Cache R", "Cost", "Msgs")
+            cols = ("Date", "Tokens", "Input", "Output", "Cache R", "Est.", "Msgs")
             widths = (110, 90, 80, 80, 110, 80, 70)
             header = ctk.CTkFrame(self._table, fg_color="transparent")
             header.pack(fill="x")
@@ -756,7 +768,7 @@ class Dashboard(ctk.CTk):
                     fmt_num(r.get("input", 0)),
                     fmt_num(r.get("output", 0)),
                     fmt_num(r.get("cache_r", 0)),
-                    fmt_money(r.get("cost", 0)),
+                    widget.api_value_label(r),
                     f"{r.get('messages', 0):,}",
                 )
                 for i, v in enumerate(vals):

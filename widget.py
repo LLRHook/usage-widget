@@ -25,7 +25,7 @@ from typing import Iterable
 
 from summary_cache import SummaryStore
 from usage_math import (
-    CLAUDE_PRICES, CODEX_PRICES, as_int, claude_estimated_cost,
+    CLAUDE_MODELS, CLAUDE_PRICES, CODEX_PRICES, as_int, claude_price_for_model, claude_value,
     codex_estimated_cost, codex_price_for_model, codex_usage_delta, codex_usage_totals,
 )
 
@@ -46,14 +46,7 @@ _CODEX_NEEDLES = (b'"turn_context"', b'"token_count"')
 
 
 def family(model: str) -> str:
-    m = model.lower() if isinstance(model, str) else ""
-    if "opus" in m:
-        return "opus"
-    if "sonnet" in m:
-        return "sonnet"
-    if "haiku" in m:
-        return "haiku"
-    return "sonnet"
+    return claude_price_for_model(model)[0]
 
 
 def parse_ts(s: str) -> datetime | None:
@@ -102,7 +95,7 @@ def _is_finite_num(v) -> bool:
 
 
 def _prices_signature() -> str:
-    raw = json.dumps({"claude": CLAUDE_PRICES, "codex": CODEX_PRICES}, sort_keys=True).encode("utf-8")
+    raw = json.dumps({"claude": CLAUDE_PRICES, "versions": CLAUDE_MODELS, "codex": CODEX_PRICES}, sort_keys=True).encode("utf-8")
     return hashlib.blake2b(raw, digest_size=16).hexdigest()
 
 
@@ -294,9 +287,9 @@ def _empty_claude_file_state(path_str: str) -> dict:
         "project_short": _claude_project_short(path_str),
         "by_day": {},
         "by_model": {},
-        "project_totals": {"tokens": 0, "cost": 0.0, "messages": 0},
+        "project_totals": {"tokens": 0, "cost": 0.0, "unpriced_tokens": 0, "messages": 0},
         "tool_use": {},
-        "totals": {"input": 0, "output": 0, "cache_w": 0, "cache_r": 0, "cost": 0.0, "messages": 0},
+        "totals": {"input": 0, "output": 0, "cache_w": 0, "cache_r": 0, "cost": 0.0, "unpriced_tokens": 0, "messages": 0},
         "sessions": set(),
         "msg_ids": set(),
         "by_day_hour": {},
@@ -386,14 +379,15 @@ def _apply_claude_record(
     cr  = as_int(usage.get("cache_read_input_tokens"))
     tok = inp + out + cw + cr
 
-    fam = family(msg.get("model", ""))
-    cost = claude_estimated_cost(inp, out, cw, cr, CLAUDE_PRICES[fam])
+    fam, estimate = claude_value(msg.get("model"), inp, out, cw, cr, usage.get("cache_creation"))
+    unpriced = tok if estimate is None else 0
+    cost = estimate or 0.0
 
     bucket = state["by_day"].get(day)
     if bucket is None:
         bucket = {
             "input": 0, "output": 0, "cache_w": 0, "cache_r": 0,
-            "cost": 0.0, "messages": 0, "by_model": {},
+            "cost": 0.0, "unpriced_tokens": 0, "messages": 0, "by_model": {},
         }
         state["by_day"][day] = bucket
     bucket["input"] += inp
@@ -401,23 +395,26 @@ def _apply_claude_record(
     bucket["cache_w"] += cw
     bucket["cache_r"] += cr
     bucket["cost"] += cost
+    bucket["unpriced_tokens"] += unpriced
     bucket["messages"] += 1
     bucket["by_model"][fam] = bucket["by_model"].get(fam, 0) + tok
 
     mb = state["by_model"].get(fam)
     if mb is None:
-        mb = {"input": 0, "output": 0, "cache_w": 0, "cache_r": 0, "cost": 0.0, "messages": 0}
+        mb = {"input": 0, "output": 0, "cache_w": 0, "cache_r": 0, "cost": 0.0, "unpriced_tokens": 0, "messages": 0}
         state["by_model"][fam] = mb
     mb["input"] += inp
     mb["output"] += out
     mb["cache_w"] += cw
     mb["cache_r"] += cr
     mb["cost"] += cost
+    mb["unpriced_tokens"] += unpriced
     mb["messages"] += 1
 
     pt = state["project_totals"]
     pt["tokens"] += tok
     pt["cost"] += cost
+    pt["unpriced_tokens"] += unpriced
     pt["messages"] += 1
 
     dh_key = f"{day}|{local.hour}"
@@ -429,6 +426,7 @@ def _apply_claude_record(
     totals["cache_w"] += cw
     totals["cache_r"] += cr
     totals["cost"] += cost
+    totals["unpriced_tokens"] += unpriced
     totals["messages"] += 1
 
     sid = rec.get("sessionId")
@@ -438,7 +436,7 @@ def _apply_claude_record(
     if state["max_ts"] is None or epoch > state["max_ts"]:
         state["max_ts"] = epoch
     if epoch >= recent_keep_cut:
-        state["recent_events"].append([epoch, tok, cost])
+        state["recent_events"].append([epoch, tok, estimate])
 
 
 def _finalise_totals(t: dict) -> dict:
@@ -711,7 +709,7 @@ def _deserialize_claude_state(raw: dict, path_str: str) -> dict | None:
     totals = raw.get("totals")
     if not isinstance(totals, dict):
         return None
-    for k in ("input", "output", "cache_w", "cache_r", "messages"):
+    for k in ("input", "output", "cache_w", "cache_r", "messages", "unpriced_tokens"):
         if not _is_nonneg_int(totals.get(k)):
             return None
     if not _is_finite_num(totals.get("cost")):
@@ -720,7 +718,8 @@ def _deserialize_claude_state(raw: dict, path_str: str) -> dict | None:
     pt = raw.get("project_totals")
     if not isinstance(pt, dict):
         return None
-    if not (_is_nonneg_int(pt.get("tokens")) and _is_nonneg_int(pt.get("messages")) and _is_finite_num(pt.get("cost"))):
+    if not (_is_nonneg_int(pt.get("tokens")) and _is_nonneg_int(pt.get("messages"))
+            and _is_nonneg_int(pt.get("unpriced_tokens")) and _is_finite_num(pt.get("cost"))):
         return None
 
     by_day = raw.get("by_day")
@@ -729,7 +728,7 @@ def _deserialize_claude_state(raw: dict, path_str: str) -> dict | None:
     for d, b in by_day.items():
         if not isinstance(d, str) or not isinstance(b, dict):
             return None
-        for k in ("input", "output", "cache_w", "cache_r", "messages"):
+        for k in ("input", "output", "cache_w", "cache_r", "messages", "unpriced_tokens"):
             if not _is_nonneg_int(b.get(k)):
                 return None
         if not _is_finite_num(b.get("cost")):
@@ -744,7 +743,7 @@ def _deserialize_claude_state(raw: dict, path_str: str) -> dict | None:
     for fam, mb in by_model.items():
         if not isinstance(fam, str) or not isinstance(mb, dict):
             return None
-        for k in ("input", "output", "cache_w", "cache_r", "messages"):
+        for k in ("input", "output", "cache_w", "cache_r", "messages", "unpriced_tokens"):
             if not _is_nonneg_int(mb.get(k)):
                 return None
         if not _is_finite_num(mb.get("cost")):
@@ -779,7 +778,8 @@ def _deserialize_claude_state(raw: dict, path_str: str) -> dict | None:
     if not isinstance(recent_events, list):
         return None
     for ev in recent_events:
-        if not (isinstance(ev, list) and len(ev) == 3 and _is_finite_num(ev[0]) and _is_nonneg_int(ev[1]) and _is_finite_num(ev[2])):
+        if not (isinstance(ev, list) and len(ev) == 3 and _is_finite_num(ev[0]) and _is_nonneg_int(ev[1])
+                and (ev[2] is None or _is_finite_num(ev[2]))):
             return None
 
     project_short = raw.get("project_short")
@@ -1156,7 +1156,7 @@ class UsageCollector:
     def _aggregate_claude(self, found: bool, now_local: datetime, stats: dict) -> dict:
         totals = {
             "input": 0, "output": 0, "cache_w": 0, "cache_r": 0,
-            "cost": 0.0, "messages": 0, "sessions": set(),
+            "cost": 0.0, "unpriced_tokens": 0, "messages": 0, "sessions": set(),
         }
         if not found:
             return {
@@ -1168,12 +1168,12 @@ class UsageCollector:
 
         by_day: dict[str, dict] = defaultdict(lambda: {
             "input": 0, "output": 0, "cache_w": 0, "cache_r": 0,
-            "cost": 0.0, "messages": 0, "by_model": defaultdict(int),
+            "cost": 0.0, "unpriced_tokens": 0, "messages": 0, "by_model": defaultdict(int),
         })
         by_model: dict[str, dict] = defaultdict(lambda: {
-            "input": 0, "output": 0, "cache_w": 0, "cache_r": 0, "cost": 0.0, "messages": 0,
+            "input": 0, "output": 0, "cache_w": 0, "cache_r": 0, "cost": 0.0, "unpriced_tokens": 0, "messages": 0,
         })
-        by_project: dict[str, dict] = defaultdict(lambda: {"tokens": 0, "cost": 0.0, "messages": 0})
+        by_project: dict[str, dict] = defaultdict(lambda: {"tokens": 0, "cost": 0.0, "unpriced_tokens": 0, "messages": 0})
         heatmap: dict[tuple[int, int], int] = defaultdict(int)
         tool_use: dict[str, int] = defaultdict(int)
 
@@ -1185,6 +1185,7 @@ class UsageCollector:
 
         burn_tokens = 0
         burn_cost = 0.0
+        burn_unpriced = 0
         claude_5h_tokens = 0
         claude_week_tokens = 0
 
@@ -1238,6 +1239,7 @@ class UsageCollector:
                 dst["cache_w"] += b["cache_w"]
                 dst["cache_r"] += b["cache_r"]
                 dst["cost"] += b["cost"]
+                dst["unpriced_tokens"] += b["unpriced_tokens"]
                 dst["messages"] += b["messages"]
                 dst_bm = dst["by_model"]
                 for fam, tok in b["by_model"].items():
@@ -1250,6 +1252,7 @@ class UsageCollector:
                 dst_m["cache_w"] += mb["cache_w"]
                 dst_m["cache_r"] += mb["cache_r"]
                 dst_m["cost"] += mb["cost"]
+                dst_m["unpriced_tokens"] += mb["unpriced_tokens"]
                 dst_m["messages"] += mb["messages"]
 
             pt = src["project_totals"]
@@ -1257,6 +1260,7 @@ class UsageCollector:
                 pb = by_project[src["project_short"]]
                 pb["tokens"] += pt["tokens"]
                 pb["cost"] += pt["cost"]
+                pb["unpriced_tokens"] += pt["unpriced_tokens"]
                 pb["messages"] += pt["messages"]
 
             for name, cnt in src["tool_use"].items():
@@ -1277,7 +1281,10 @@ class UsageCollector:
                             claude_5h_tokens += tok
                             if ep >= burn_cut_ep:
                                 burn_tokens += tok
-                                burn_cost += cost
+                                if cost is None:
+                                    burn_unpriced += tok
+                                else:
+                                    burn_cost += cost
 
             ft = src["totals"]
             totals["input"] += ft["input"]
@@ -1285,6 +1292,7 @@ class UsageCollector:
             totals["cache_w"] += ft["cache_w"]
             totals["cache_r"] += ft["cache_r"]
             totals["cost"] += ft["cost"]
+            totals["unpriced_tokens"] += ft["unpriced_tokens"]
             totals["messages"] += ft["messages"]
             totals["sessions"].update(src["sessions"])
 
@@ -1313,7 +1321,8 @@ class UsageCollector:
             "projects":   top_projects,
             "heatmap":    heatmap_grid,
             "tools":      top_tools,
-            "burn": {"tokens_last_60min": burn_tokens, "cost_last_60min": burn_cost},
+            "burn": {"tokens_last_60min": burn_tokens, "cost_last_60min": burn_cost,
+                     "unpriced_tokens": burn_unpriced},
             "windows": {
                 "claude_5h_tokens": claude_5h_tokens,
                 "claude_week_tokens": claude_week_tokens,
@@ -1578,12 +1587,16 @@ def fmt_money(n: float) -> str:
     return f"${n:,.2f}"
 
 
-def codex_value_label(bucket: dict) -> str:
+def api_value_label(bucket: dict) -> str:
     missing = bucket.get("unpriced_tokens", 0)
     if missing:
         return "No rate" if missing >= bucket.get("tokens", 0) else "Partial"
     value = float(bucket.get("cost", 0) or 0)
     return "<$0.01" if 0 < value < 0.01 else fmt_money(value)
+
+
+def codex_value_label(bucket: dict) -> str:
+    return api_value_label(bucket)
 
 
 def claude_window_tokens(hours: float, now: datetime | None = None) -> int:
@@ -1632,7 +1645,6 @@ def build_view(
 ) -> dict:
     now_local = now.astimezone() if now is not None else datetime.now().astimezone()
     today = now_local.strftime("%Y-%m-%d")
-    week_cut = (now_local - timedelta(days=6)).date()
     days_7 = [(now_local - timedelta(days=i)).strftime("%Y-%m-%d") for i in range(6, -1, -1)]
 
     c_today = claude["by_day"].get(today, {})
@@ -1644,22 +1656,6 @@ def build_view(
     # 7-day series for sparklines
     def series(by_day: dict, key: str) -> list[float]:
         return [float(by_day.get(d, {}).get(key, 0) or 0) for d in days_7]
-
-    week_claude_cost = sum(
-        float(b.get("cost", 0))
-        for d, b in claude["by_day"].items()
-        if datetime.fromisoformat(d).date() >= week_cut
-    )
-    week_codex_tokens = sum(
-        b.get("tokens", b.get("input", 0) + b.get("output", 0))
-        for d, b in codex["by_day"].items()
-        if datetime.fromisoformat(d).date() >= week_cut
-    )
-    week_codex_cost = sum(
-        float(b.get("cost", 0))
-        for d, b in codex["by_day"].items()
-        if datetime.fromisoformat(d).date() >= week_cut
-    )
 
     # Sliding-window usage: reuse single-pass collector results when present to
     # avoid rescanning all Claude JSONLs twice more.
@@ -1701,6 +1697,7 @@ def build_view(
             "output":   b.get("output", 0),
             "cache_r":  b.get("cache_r", 0),
             "cost":     b.get("cost", 0.0),
+            "unpriced_tokens": b.get("unpriced_tokens", 0),
             "messages": b.get("messages", 0),
         })
         xb = codex["by_day"].get(d, {})
@@ -1734,6 +1731,7 @@ def build_view(
                 "cache_r": claude_sum(c_today, "cache_r"),
                 "cache_w": claude_sum(c_today, "cache_w"),
                 "cost": claude_sum(c_today, "cost"),
+                "unpriced_tokens": c_today.get("unpriced_tokens", 0),
                 "messages": int(c_today.get("messages", 0) or 0),
             },
             "totals":      claude["totals"],
@@ -1743,7 +1741,8 @@ def build_view(
             "tools":       claude.get("tools", []),
             "burn":        claude.get("burn", {}),
             "daily":       daily_table,
-            "week_cost":   week_claude_cost,
+            "week_cost":   sum(row["cost"] for row in daily_table),
+            "week_unpriced_tokens": sum(row["unpriced_tokens"] for row in daily_table),
             "series_cost": series(claude["by_day"], "cost"),
             "series_tokens": [r["tokens"] for r in daily_table],
         },
@@ -1764,8 +1763,8 @@ def build_view(
             "rate_limits": codex.get("rate_limits"),
             "rate_limits_at": codex.get("rate_limits_at"),
             "daily": codex_daily_table,
-            "week_tokens": week_codex_tokens,
-            "week_cost": week_codex_cost,
+            "week_tokens": sum(row["tokens"] for row in codex_daily_table),
+            "week_cost": sum(row["cost"] for row in codex_daily_table),
             "week_unpriced_tokens": sum(row["unpriced_tokens"] for row in codex_daily_table),
             "series_tokens": series(codex["by_day"], "tokens"),
             "series_cost": series(codex["by_day"], "cost"),
@@ -1799,7 +1798,7 @@ def main() -> int:
 
     if args.summary:
         print(f"  Claude today: {fmt_num(view['claude']['today']['tokens'])} tokens · "
-              f"{fmt_money(view['claude']['today']['cost'])}")
+              f"{api_value_label(view['claude']['today'])}")
         print(f"  Codex today:  {fmt_num(view['codex']['today']['tokens'])} tokens · "
               f"{codex_value_label(view['codex']['today'])} · "
               f"{view['codex']['today']['sessions']} sessions")

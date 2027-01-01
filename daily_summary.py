@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Iterable
 
 from usage_math import (
-    CLAUDE_PRICES, CODEX_PRICES, claude_estimated_cost,
+    CODEX_PRICES, claude_value,
     codex_estimated_cost, codex_usage_delta, codex_usage_totals,
 )
 
@@ -57,9 +57,7 @@ def _usage_for_day(day: date, rows: Iterable[Row], seen: set[str]):
             if when != day:
                 continue
             inp, out, write, read = (usage.get(k, 0) for k in CLAUDE)
-            parts = _text(msg.get("model")).split("-")
-            rate = next((v for k, v in CLAUDE_PRICES.items() if k in parts), None)
-            cost = claude_estimated_cost(inp, out, write, read, rate) if rate else None
+            _, cost = claude_value(msg.get("model"), inp, out, write, read, usage.get("cache_creation"))
             yield "claude", inp + write + read, out, cost
         elif kind == "turn_context":
             payload = rec.get("payload")

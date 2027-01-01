@@ -21,9 +21,27 @@ Each icon shows percentage left. Clicking any icon opens the native stats dashbo
 
 ![Tray demo](docs/media/tray-demo.gif)
 
+## Plan a session offline
+
+Open [pace.html](pace.html) in a browser. The file works by itself. It
+never reads an account or saves entries. Enter the **used** percentage
+for each window, the time until it resets and how many minutes you want
+to work. The tray shows **left**, so 37.5% left means 62.5% used.
+
+In the example, the five-hour window has 37.5 points left for 150 minutes.
+An hour at an even pace would use 15 points. The weekly window has
+40 points for 100 hours, or 0.40 points for that hour. Compare each
+reading only to its own target. The scales differ. Use **Keep for
+comparison**, change the session to 45 minutes and compare 11.25 and
+0.30 points with the first plan. Printing includes the entered readings.
+
+The dashboard uses the next hour, stopping sooner if the window resets.
+Missing readings have no target. A target is a guide to spreading usage
+over time. It cannot predict how much a particular task will consume.
+
 ## How to read the estimates
 
-The Codex card, model list, command-line summary and offline fixture report
+The Claude and Codex cards, model list, command-line summary and offline fixture report
 use a common Standard text-rate estimate. The API-equivalent value cannot
 tell you how much a subscription, credit pack or invoice cost. A rate-only
 event does not reset the previous token counters.
@@ -33,11 +51,18 @@ event does not reset the previous token counters.
   supply the GPT-6 text rates checked on January 1, 2027. They cover GPT-6.3
   Astra, 6.2 Astra, 6.2 Sol, 6.1 Terra and 6 Luna. Older entries retain the
   existing bundled estimates.
-- Each positive counter interval is treated as one request. Above 272,000
+- Each positive Codex counter interval is treated as one request. Above 272,000
   input tokens including cached input, the long rates apply to that whole
   interval. Some logs consolidate requests. The estimate ignores actual
   service tier, separate cache writes, tool calls, discounts and subscriptions.
-- **No rate** means the Codex tokens have no matching price. **Partial**
+- [Anthropic’s Standard pricing](https://platform.claude.com/docs/en/about-claude/pricing)
+  and [cache durations](https://platform.claude.com/docs/en/build-with-claude/prompt-caching)
+  supply the Claude rates checked on January 1, 2027. The model version
+  matters. For example, Sonnet 5.6 has different rates from Sonnet 4.6.
+  Five-minute writes are assumed unless a duration split is present.
+  Inconsistent splits have no price. Haiku 5.5 uses the long rates above
+  100,000 input tokens, including cache writes and reads.
+- **No rate** means the tokens have no matching price. **Partial**
   means only some have a price. CLI JSON preserves the known subtotal in
   `cost` and reports `unpriced_tokens` as well. The daily fixture report
   leaves its estimate empty when any record is unpriced.
@@ -46,6 +71,10 @@ For a fictional Astra example, run
 `python daily_summary.py --date 2026-12-31 --fixture-dir examples/standard`.
 The timestamp is noon Eastern. Select the matching local date in other time
 zones. The example has 9,050 tokens and a Standard API estimate of USD 0.0444.
+
+For a fictional Opus 5.6 request with both cache durations, run
+`python daily_summary.py --date 2026-12-31 --fixture-dir examples/durations`.
+The example counts 790 tokens. The Standard estimate is USD 0.00563.
 
 ## Try a daily summary offline
 

@@ -36,6 +36,7 @@ except ImportError:  # pragma: no cover - allows headless unit testing without p
     pystray = None  # type: ignore[assignment]
 
 import widget
+from pace import measured_percent
 
 HERE = Path(__file__).resolve().parent
 WIDGET_PY = HERE / "widget.py"
@@ -231,10 +232,7 @@ class Stats:
             data = {}
 
         def util(key: str) -> float | None:
-            try:
-                return float(plan[key]) * 100
-            except (KeyError, TypeError, ValueError):
-                return None
+            return measured_percent(plan.get(key), fraction=True)
 
         claude_5h_used = util("anthropic-ratelimit-unified-5h-utilization")
         claude_7d_used = util("anthropic-ratelimit-unified-7d-utilization")
@@ -242,12 +240,7 @@ class Stats:
         def left(u): return None if u is None else max(0.0, 100 - u)
 
         def codex_snapshot(bucket):
-            if not bucket:
-                return {"used": None, "left": None, "tokens": None, "fallback": False}
-            try:
-                used = float(bucket.get("used_percent", 0) or 0)
-            except (TypeError, ValueError):
-                used = None
+            used = measured_percent(bucket.get("used_percent")) if isinstance(bucket, dict) else None
             return {"used": used, "left": left(used), "tokens": None, "fallback": False}
 
         # Fallback for Claude: when the plan probe isn't available, surface

@@ -4,13 +4,71 @@ from __future__ import annotations
 
 import math
 
-# Per-million-token list prices (USD). Conservative public figures —
-# these are display estimates, not billing-grade numbers.
+# Standard USD per million tokens. The keys are price groups, not model
+# prefix matches. Only explicit versions and optional snapshots are priced.
+def _claude_rate(inp: float, out: float, hit: float) -> dict:
+    return {"in": inp, "out": out, "cache_w": 1.25 * inp,
+            "cache_1h": 2 * inp, "cache_r": hit}
+
+
 CLAUDE_PRICES = {
-    "opus":   {"in": 15.00, "cache_w": 18.75, "cache_r": 1.50, "out": 75.00},
-    "sonnet": {"in":  3.00, "cache_w":  3.75, "cache_r": 0.30, "out": 15.00},
-    "haiku":  {"in":  0.80, "cache_w":  1.00, "cache_r": 0.08, "out":  4.00},
+    "opus": _claude_rate(15, 75, 1.5),
+    "opus-4-5": _claude_rate(5, 25, 0.50),
+    "opus-5-5": _claude_rate(4, 20, 0.20),
+    "sonnet": _claude_rate(3, 15, 0.30),
+    "sonnet-5": _claude_rate(2, 10, 0.20),
+    "sonnet-5-5": _claude_rate(2, 10, 0.10),
+    "haiku-4-5": _claude_rate(1, 5, 0.10),
+    "haiku-5-5": {**_claude_rate(0.10, 0.50, 0.01), "long_above": 100_000,
+                  "long": _claude_rate(0.50, 2.50, 0.05)},
+    "fable-5-2": _claude_rate(8, 40, 0.20),
 }
+
+CLAUDE_MODELS = {
+    "opus-4": "opus", "opus-4-1": "opus",
+    "opus-4-5": "opus-4-5", "opus-4-6": "opus-4-5",
+    "opus-4-7": "opus-4-5", "opus-4-8": "opus-4-5", "opus-5": "opus-4-5",
+    "opus-5-5": "opus-5-5", "opus-5-6": "opus-5-5",
+    "sonnet-4": "sonnet", "sonnet-4-5": "sonnet", "sonnet-4-6": "sonnet",
+    "sonnet-5": "sonnet-5", "sonnet-5-5": "sonnet-5-5", "sonnet-5-6": "sonnet-5-5",
+    "haiku-4-5": "haiku-4-5", "haiku-5-5": "haiku-5-5",
+    "fable-5-2": "fable-5-2",
+}
+
+
+def claude_price_for_model(model: str | None) -> tuple[str, dict | None]:
+    if not isinstance(model, str) or not model.lower().startswith("claude-"):
+        return "other", None
+    version = model[7:].lower().replace(".", "-")
+    name, _, tail = version.rpartition("-")
+    if len(tail) == 8 and tail.isascii() and tail.isdigit():
+        version = name
+    family = version.partition("-")[0]
+    if family not in ("opus", "sonnet", "haiku", "fable"):
+        family = "other"
+    return family, CLAUDE_PRICES.get(CLAUDE_MODELS.get(version))
+
+
+def claude_value(model, inp: int, out: int, cw: int, cr: int, creation=None) -> tuple[str, float | None]:
+    """Estimate one Standard request. A malformed duration split has no estimate."""
+    family, price = claude_price_for_model(model)
+    if price is None:
+        return family, None
+    hour = 0
+    if creation is not None:
+        if not isinstance(creation, dict):
+            return family, None
+        hour = creation.get("ephemeral_1h_input_tokens", 0)
+        if type(hour) is not int or not 0 <= hour <= cw:
+            return family, None
+        short = creation.get("ephemeral_5m_input_tokens", cw - hour)
+        if type(short) is not int or short != cw - hour:
+            return family, None
+    if "long_above" in price and inp + cw + cr > price["long_above"]:
+        price = price["long"]
+    value = claude_estimated_cost(inp, out, cw - hour, cr, price)
+    return family, value + hour * price["cache_1h"] / 1_000_000
+
 
 # OpenAI per-million-token list prices (USD). These are API-value display
 # estimates, not billing-grade numbers for a ChatGPT/Codex subscription.
