@@ -1,0 +1,299 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light">
+<title>Plan a session · Usage Widget</title>
+<style>
+*{box-sizing:border-box}
+:root{--ink:#142b40;--navy:#122942;--muted:#435f72;--blue:#1168ae;--sky:#83d8ff;--mint:#89efd1;--ocean:#085c6e;--line:#c0d0d9;--paper:#f4f8fa}
+body{margin:0;font:1rem/1.45 system-ui,sans-serif;color:var(--ink);background:var(--paper)}
+main{max-width:69rem;margin:auto;padding:1.9rem clamp(1rem,4vw,3.5rem) 3rem}
+h1,h2,h3,p,fieldset,figure{margin:0}button,input{font:inherit;color:inherit}button{cursor:pointer;font-weight:650}
+button,input{border:1px solid #869dad;border-radius:.46rem;background:#fff;line-height:1.2}
+button{padding:.66rem .92rem;min-height:44px}
+button:hover{background:#e5f2fa;border-color:var(--blue)}
+button:disabled{cursor:default;background:#f4f6f8;color:#5f7282;border-color:var(--line)}
+button[aria-pressed=true],#pin{background:var(--blue);border-color:var(--blue);color:white}
+#pin:hover{background:#084f86}
+#pin:disabled{color:#f3f8ff;background:#687b87;border-color:#687b87}
+input{padding:.55rem .58rem;width:100%;min-width:0;min-height:44px;font-size:1.07rem;font-variant-numeric:tabular-nums;font-weight:600}
+input[aria-invalid=true]{border-color:#b52330;box-shadow:inset 0 0 0 1px #b52330}
+:focus-visible{outline:3px solid #ae3d07;outline-offset:3px}
+.top,.actions,.brand,.choices,.row{display:flex;align-items:center;gap:.6rem;flex-wrap:wrap}
+.top,.row{justify-content:space-between}
+.brand,.eyebrow,.number,.legend,.label{font-size:.82rem;font-weight:650}
+.brand{text-transform:uppercase;letter-spacing:.09em}
+.brand svg{color:var(--blue)}
+.actions button{font-size:.91rem}
+h1{font-size:clamp(2.25rem,5vw,3.6rem);line-height:1.06;letter-spacing:-.05em;margin:1.65rem 0 .62rem}
+header p{max-width:44rem;color:var(--muted);font-size:1.07rem}
+.layout{display:grid;grid-template-columns:minmax(18rem, .9fr) minmax(22rem,1.1fr);gap:1.4rem;align-items:stretch;margin-top:1.65rem}
+form,.reading{border-radius:1.2rem;padding:clamp(1.05rem,2.7vw,1.8rem);min-width:0}
+form{background:white;border:1px solid var(--line)}
+fieldset{min-width:0;border:none;padding:0}
+fieldset+fieldset{margin-top:1.25rem}
+legend{padding:0;font-size:1.11rem;font-weight:700;letter-spacing:-.02em}
+label{display:block;color:var(--muted);font-size:.86rem;font-weight:550;min-width:0}
+label input{display:block;margin-top:.34rem;color:var(--ink)}
+.fields{display:grid;grid-template-columns:1.12fr 1fr 1fr;gap:.65rem;margin-top:.68rem}
+.duration{display:flex;flex-wrap:wrap;align-items:end;gap:.72rem;margin-top:.72rem}
+.duration label{width:5.7rem}
+.choices{gap:.36rem}
+.choices button{font-size:.88rem;padding:.6rem .72rem}
+#inputs-end{border-top:1px solid var(--line);margin-top:1.38rem;padding-top:1.12rem}
+#origin{font-size:.88rem;color:var(--muted);margin-bottom:.74rem}
+.error{font-size:.88rem;color:#99242c;margin-top:.58rem}
+.error:empty{display:none}
+.reading{background:var(--navy);color:white;display:flex;flex-direction:column}
+.reading h2{font-size:1.38rem;letter-spacing:-.02em}
+.reading .row:first-child{padding-bottom:1.12rem;border-bottom:1px solid #496078}
+.number{font-family:ui-monospace,Consolas,monospace;font-weight:500;letter-spacing:.035em;color:#c7e1f3}
+.meter{--tone:var(--sky);margin:1.38rem 0 .55rem}
+.meter.week{--tone:var(--mint)}
+.meter h3{font-weight:600;font-size:1rem;color:var(--tone)}
+.result{display:flex;align-items:baseline;flex-wrap:wrap;gap:.6rem;line-height:1.1;margin-top:.26rem}
+.result strong{font-size:clamp(2.65rem,5.4vw,4.1rem);font-weight:580;letter-spacing:-.046em;font-variant-numeric:tabular-nums}
+.result span{color:#cfe1ed;font-weight:550;font-size:.95rem}
+.bar{height:1.04rem;display:flex;border-radius:.25rem;overflow:hidden;background:#3c5570;margin:.86rem 0 .43rem}
+.bar i{display:block;background:repeating-linear-gradient(125deg,#7893aa,#7893aa 3px,#59788e 3px,#59788e 6px)}
+.bar b{display:block;background:var(--tone)}
+.detail,.compare{font-size:.92rem;color:#d6e3ed;font-variant-numeric:tabular-nums}
+.compare{display:block;color:var(--tone);margin-top:.38rem}
+.compare:empty{display:none}
+.key{margin-top:auto;padding-top:1.4rem}
+.legend{color:#d6e3ed;display:flex;align-items:center;gap:.5rem 1.15rem;flex-wrap:wrap}
+.legend span{display:inline-flex;align-items:center;gap:.38rem}
+.legend span:before{content:'';display:inline-block;width:1.1rem;height:.68rem;background:#3c5570;border-radius:.12rem;border:1px solid #a1bdd0}
+.legend span:first-child:before{background:repeating-linear-gradient(125deg,#7893aa,#7893aa 3px,#59788e 3px,#59788e 6px)}
+.legend span:nth-child(2):before{background:linear-gradient(90deg,var(--sky) 50%,var(--mint) 50%)}
+.explain{font-size:.9rem;color:#d6e3ed;border-top:1px solid #496078;padding-top:.92rem;margin-top:1rem}
+.note{margin:1.35rem 0 0;color:var(--muted);font-size:.93rem}
+.note b{color:var(--ink)}
+#saved{display:flex;gap:.82rem;align-items:center;justify-content:space-between;flex-wrap:wrap;border-block:1px solid #a5bdcd;margin-top:1.1rem;padding-block:.92rem}
+#saved p{max-width:42rem;overflow-wrap:anywhere}
+#saved[hidden]{display:none}
+.sr{position:absolute;clip-path:inset(50%);height:1px;width:1px;overflow:hidden}
+@media(max-width:48rem){.layout{grid-template-columns:1fr}.result strong{font-size:3.1rem}main{max-width:36rem}fieldset+fieldset{margin-top:.91rem}.top{align-items:start}#pin{flex:1}}
+@media(max-width:24rem){.fields{gap:.36rem}.fields label{font-size:.78rem}input{padding-inline:.38rem}main{padding:1.15rem .84rem}.choices button{padding-inline:.53rem}.actions{gap:.4rem}.actions button{font-size:.82rem;padding-inline:.65rem}}
+@page{margin:15mm}
+@media print{
+ :root{--paper:white;--navy:white;--line:#aaa;font-size:10pt}
+ body,main{padding:0;margin:0;max-width:none}
+ button,.choices,#inputs-end,.actions,.error,.legend{display:none}
+ .layout{display:block}
+ form{display:grid;grid-template-columns:.65fr 2fr 2fr;gap:1.5rem;padding:.7rem}
+ fieldset+fieldset{margin:0}input{border:none;appearance:textfield;padding:0;min-height:1rem}
+ .reading{padding:1.4rem 0}.reading h2,.reading h3,.reading .number,.result,.result span,.reading p{color:#101c2b}
+ .result strong{font-size:28pt}.bar{print-color-adjust:exact;-webkit-print-color-adjust:exact}
+ .key{padding-top:.6rem}#saved{break-inside:avoid}
+}
+</style>
+</head>
+<body>
+<main>
+<header>
+  <div class="top">
+    <div class="brand">
+      <svg width="32" height="28" viewBox="0 0 32 28" fill="none" stroke="currentColor" stroke-width="4" aria-hidden="true"><path d="M2 6h28M2 14h18M2 22h9"/><path stroke="#117856" d="M23 14h7M14 22h16"/></svg>
+      Usage Widget
+    </div>
+    <div class="actions"><button type="button" id="example">Example</button><button type="button" id="clear">Clear</button><button type="button" id="print">Print</button></div>
+  </div>
+  <h1>Plan a session</h1>
+  <p>How much of each window can you use at an even pace? Enter the percentage <b>used</b> and time left at your last check.</p>
+</header>
+<noscript>Enable JavaScript to calculate. To work it out by hand, multiply the unused percentage by the share of time you plan to work, stopping at the reset.</noscript>
+<div class="layout">
+<form id="inputs" autocomplete="off" novalidate>
+  <fieldset>
+    <legend>Work session</legend>
+    <div class="duration">
+      <label>Minutes<input id="duration" type="number" value="60" min="1" max="1440" step="1" required></label>
+      <div class="choices" role="group" aria-label="Session duration in minutes">
+        <button type="button" data-length="15">15</button><button type="button" data-length="30">30</button>
+        <button type="button" data-length="45">45</button><button type="button" data-length="60">60</button>
+      </div>
+    </div>
+    <p class="error" id="time-error"></p>
+  </fieldset>
+  <fieldset>
+    <legend>Five-hour window</legend>
+    <div class="fields">
+      <label>Used (%)<input id="five-used" type="number" inputmode="decimal" value="62.5" min="0" max="100" step="any" required></label>
+      <label>Hours left<input id="five-hour" type="number" value="2" min="0" max="5" step="1" required></label>
+      <label>Min left<input id="five-min" type="number" value="30" min="0" max="59" step="1" required></label>
+    </div>
+    <p class="error" id="five-error"></p>
+  </fieldset>
+  <fieldset>
+    <legend>Weekly window</legend>
+    <div class="fields">
+      <label>Used (%)<input id="week-used" type="number" inputmode="decimal" value="60" min="0" max="100" step="any" required></label>
+      <label>Hours left<input id="week-hour" type="number" value="100" min="0" max="168" step="1" required></label>
+      <label>Min left<input id="week-min" type="number" value="0" min="0" max="59" step="1" required></label>
+    </div>
+    <p class="error" id="week-error"></p>
+  </fieldset>
+  <div id="inputs-end">
+    <p id="origin">Example numbers. Edit them here without connecting an account.</p>
+    <div class="row"><button type="button" id="pin" disabled>Keep for comparison</button><a href="#targets">See targets</a></div>
+  </div>
+</form>
+<section id="targets" class="reading" aria-labelledby="heading" tabindex="-1">
+  <div class="row"><h2 id="heading">Even pace</h2><span id="stamp" class="number"></span></div>
+  <div class="meter">
+    <h3>Five-hour window</h3>
+    <p class="result"><strong id="five-result">—</strong><span id="five-unit"></span></p>
+    <div class="bar" aria-hidden="true"><i id="five-past"></i><b id="five-current"></b></div>
+    <p class="detail" id="five-detail"></p><p class="compare" id="five-compare"></p>
+  </div>
+  <div class="meter week">
+    <h3>Weekly window</h3>
+    <p class="result"><strong id="week-result">—</strong><span id="week-unit"></span></p>
+    <div class="bar" aria-hidden="true"><i id="week-past"></i><b id="week-current"></b></div>
+    <p class="detail" id="week-detail"></p><p class="compare" id="week-compare"></p>
+  </div>
+  <div class="key">
+    <div class="legend"><span>Used</span><span>This session</span><span>Later</span></div>
+    <p class="explain">A point moves a reading from 40% to 41%. Each window has its own scale. Stop at the next reset and check again.</p>
+  </div>
+</section>
+</div>
+<div id="saved" hidden><p id="snapshot"></p><button id="forget" type="button">Remove comparison</button></div>
+<p class="note"><b>How it works</b> &nbsp; Each target is the unused percentage multiplied by your share of the remaining time. It assumes an even pace. A task could use more or less. The tab keeps numbers in memory only. A printed copy includes your entries.</p>
+<div class="sr" id="summary" role="status" aria-atomic="true"></div>
+</main>
+<script>
+"use strict";
+const byId = id => document.getElementById(id);
+const presets = Array.from(document.querySelectorAll("[data-length]"));
+const windows = ["five", "week"];
+const limits = {five: 5, week: 168};
+const labels = {five: "Five-hour", week: "Weekly"};
+let comparison = null;
+let current;
+let example = true;
+
+function sessionPace(used, minutesToReset, minutes) {
+  if (!Number.isFinite(used) || used < 0 || used > 100 ||
+      !Number.isFinite(minutesToReset) || minutesToReset <= 0 ||
+      !Number.isInteger(minutes) || minutes < 1 || minutes > 1440) return null;
+  const reachesReset = minutesToReset <= minutes;
+  const available = 100 - used;
+  const points = reachesReset ? available : available * (minutes * 60) / (minutesToReset * 60);
+  return {used, points, reachesReset, minutesToReset};
+}
+
+function amount(value) {
+  if (!value) return "0";
+  if (value < 0.01) return "<0.01";
+  const digits = value.toFixed(2);
+  return value >= 1 && digits.endsWith("0") ? digits.slice(0, -1) : digits;
+}
+
+function reportError(fields, id, message) {
+  byId(id).textContent = message;
+  for (const el of fields) {
+    el.setAttribute("aria-invalid", String(Boolean(message)));
+    el.setAttribute("aria-describedby", id);
+  }
+}
+
+function readWindow(key, minutes) {
+  const fields = ["used", "hour", "min"].map(name => byId(key + "-" + name));
+  const [used, hours, mins] = fields.map(el => el.valueAsNumber);
+  const left = hours * 60 + mins;
+  let message = "";
+  if (fields.some(el => el.validity.badInput)) message = "Use a number in each field.";
+  else if (fields.every(el => !el.value)) message = "";
+  else if (fields.some(el => !el.value)) message = "Fill every field, using 0 where needed.";
+  else if (!fields[0].validity.valid) message = "Use a percentage between 0 and 100.";
+  else if (!fields[2].validity.valid) message = "Enter whole minutes from 0 to 59.";
+  else if (!fields[1].validity.valid || left > limits[key] * 60) {
+    message = "Enter whole hours within the " + limits[key] + "-hour window.";
+  } else if (left === 0) message = "Reset due. Enter a fresh reading.";
+  reportError(fields, key + "-error", message);
+  return message ? null : sessionPace(used, left, minutes);
+}
+
+function showWindow(key, plan) {
+  const duration = plan ? plan.minutesToReset : 0;
+  const text = amount(plan?.points);
+  byId(key + "-result").textContent = plan ? text : "—";
+  byId(key + "-unit").textContent = plan ? "points" : "";
+  byId(key + "-past").style.width = (plan?.used ?? 0) + "%";
+  byId(key + "-current").style.width = (plan?.points ?? 0) + "%";
+  byId(key + "-detail").textContent = !plan ? "Enter a valid session and window." :
+    plan.used === 100 ? "No points left in this window." :
+    plan.reachesReset ? "Through reset in " + duration + " min. Check again then." :
+    amount(100 - plan.used - plan.points) + " points left after this session.";
+  const saved = comparison?.[key];
+  byId(key + "-compare").textContent = saved && plan ?
+    "Kept target for " + comparison.minutes + " min · " + amount(saved.points) + " points" : "";
+  return labels[key] + (plan ? " target " + text + " points." : " target unavailable.");
+}
+
+function render() {
+  const field = byId("duration");
+  const minutes = field.valueAsNumber;
+  const valid = field.validity.valid;
+  reportError([field], "time-error", !valid && (field.value || field.validity.badInput) ?
+    "Enter a whole number from 1 to 1,440." : "");
+  byId("stamp").textContent = valid ? minutes + " min" : "—";
+  presets.forEach(b => b.setAttribute("aria-pressed", String(+b.dataset.length === minutes)));
+  current = {minutes};
+  const summary = [];
+  for (const key of windows) {
+    current[key] = readWindow(key, minutes);
+    summary.push(showWindow(key, current[key]));
+  }
+  byId("summary").textContent = summary.join(" ");
+  byId("origin").textContent = example ? "Example numbers. Edit them here without connecting an account." :
+    "Manual estimate. Update your readings after a reset.";
+  byId("pin").disabled = byId("print").disabled = !current.five && !current.week;
+  byId("pin").textContent = comparison ? "Replace comparison" : "Keep for comparison";
+  byId("saved").hidden = !comparison;
+  byId("snapshot").textContent = comparison ? "Kept · " + comparison.minutes + " min. " +
+    windows.filter(key => comparison[key]).map(key => {
+      const w = comparison[key];
+      return labels[key] + " " + amount(w.points) + " points (" + w.used + "% used, " + w.minutesToReset + " min left).";
+    }).join(" ") : "";
+}
+
+byId("inputs").addEventListener("submit", event => event.preventDefault());
+byId("inputs").addEventListener("input", () => { example = false; render(); });
+presets.forEach(button => button.addEventListener("click", () => {
+  byId("duration").value = button.dataset.length;
+  example = false;
+  render();
+}));
+byId("pin").addEventListener("click", () => {
+  comparison = current;
+  render();
+  byId("summary").textContent = "Kept the " + comparison.minutes + " minute plan. Edit the inputs to compare.";
+});
+byId("forget").addEventListener("click", () => {
+  comparison = null;
+  render();
+  (byId("pin").disabled ? byId("duration") : byId("pin")).focus();
+});
+byId("clear").addEventListener("click", () => {
+  example = false;
+  comparison = null;
+  document.querySelectorAll("input").forEach(input => { input.value = ""; });
+  render();
+  byId("duration").focus();
+});
+byId("example").addEventListener("click", () => {
+  example = true;
+  comparison = null;
+  byId("inputs").reset();
+  render();
+});
+byId("print").addEventListener("click", () => window.print());
+render();
+</script>
+</body>
+</html>
