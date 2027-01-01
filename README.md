@@ -98,6 +98,26 @@ To remove the old Windows widget package from previous builds, run:
 Get-AppxPackage -Name AIUsageWidget | Remove-AppxPackage
 ```
 
+## Local summary cache
+
+The tray, dashboard and CLI share `%TEMP%\ai-usage\summaries.sqlite3` on
+Windows. Other platforms use `~/.cache/ai-usage/summaries.sqlite3`. The first
+run reads the logs. Later polls save only summaries for changed files and
+remove summaries for missing files. Idle polls write nothing. Cache loading
+can take slightly longer than reading a single JSON document.
+
+Summaries include local paths, timestamps, identifiers, usage counts, model
+and tool names. They omit prompt and response bodies. Treat the file as private.
+After quitting the app you can delete the summary database. The original logs
+are the source of truth. New rates, time zones and log roots invalidate the
+previous summaries. A busy database does not prevent an in-memory report.
+
+For `widget.py`, use `--no-cache` to skip summary storage or `--cache-path`
+to choose a file. Use a dedicated `.sqlite3` file for incremental writes.
+Other extensions keep the legacy JSON behavior and rewrite the whole file
+when a log changes. Existing JSON files are left in place when switching
+to the new default. The separate rate-limit cache is unaffected.
+
 ## Data Sources
 
 - Claude data is read from `%USERPROFILE%\.claude\projects`.

@@ -23,6 +23,7 @@ from pathlib import Path
 from tempfile import gettempdir
 from typing import Iterable
 
+from summary_cache import SummaryStore
 from usage_math import (
     CLAUDE_PRICES, CODEX_PRICES, as_int, claude_estimated_cost,
     codex_estimated_cost, codex_price_for_model, codex_usage_delta, codex_usage_totals,
@@ -31,7 +32,9 @@ from usage_math import (
 HOME = Path.home()
 CLAUDE_PROJECTS = HOME / ".claude" / "projects"
 CODEX_SESSIONS = HOME / ".codex" / "sessions"
-DEFAULT_CACHE_PATH = Path(gettempdir()) / "ai_usage_collector_cache_v1.json"
+# Keep the old JSON cache untouched. A custom non-SQLite path still uses JSON.
+_CACHE_ROOT = Path(gettempdir()) if os.name == "nt" else HOME / ".cache"
+DEFAULT_CACHE_PATH = _CACHE_ROOT / "ai-usage" / "summaries.sqlite3"
 
 CACHE_VERSION = 1
 PREFIX_CHECK_BYTES = 512
@@ -887,7 +890,11 @@ class UsageCollector:
     ) -> None:
         self._claude_projects = claude_projects
         self._codex_sessions = codex_sessions
-        self._cache_path = cache_path
+        self._cache_path = Path(cache_path) if cache_path is not None else None
+        self._store = (
+            SummaryStore(self._cache_path)
+            if self._cache_path and self._cache_path.suffix.lower() == ".sqlite3" else None
+        )
         self._ratelimit_cache_path = ratelimit_cache_path
         self._claude_files: dict[str, dict] = {}
         self._codex_files: dict[str, dict] = {}
@@ -919,6 +926,9 @@ class UsageCollector:
             "malformed_lines": 0,
             "cache_loaded": False,
             "cache_saved": False,
+            "cache_rows_written": 0,
+            "cache_rows_removed": 0,
+            "cache_payload_bytes": 0,
         }
 
     def _ensure_env_current(self, now_local: datetime) -> None:
@@ -950,7 +960,10 @@ class UsageCollector:
             self._cache_rewrite_needed = True
 
         try:
-            data = json.loads(self._cache_path.read_text(encoding="utf-8"))
+            data = (
+                self._store.load() if self._store else
+                json.loads(self._cache_path.read_text(encoding="utf-8"))
+            )
         except (OSError, ValueError, TypeError, RecursionError):
             _reject()
             return
@@ -1001,6 +1014,8 @@ class UsageCollector:
         self._claude_dedup_cache.clear()
         self._claude_generation += 1
         self._claude_dedup_generation = -1
+        if self._store:
+            self._store.remember({"claude": c_loaded, "codex": x_loaded})
         stats["cache_loaded"] = True
 
     def _save_cache(self, stats: dict, now_local: datetime) -> None:
@@ -1014,16 +1029,34 @@ class UsageCollector:
             "codex_root": str(x_root),
             "prices_hash": prices_hash,
             "tz_sig": tz_sig,
+        }
+        if self._store:
+            result = self._store.save(
+                payload,
+                {"claude": self._claude_files, "codex": self._codex_files},
+                {"claude": _serialize_claude_state, "codex": _serialize_codex_state},
+                rebuild=self._cache_rewrite_needed,
+            )
+            self._cache_rewrite_needed = result is None
+            if result is not None:
+                stats.update(result)
+                stats["cache_saved"] = True
+            return
+
+        payload.update({
             "claude_files": {p: _serialize_claude_state(st) for p, st in self._claude_files.items()},
             "codex_files": {p: _serialize_codex_state(st) for p, st in self._codex_files.items()},
-        }
+        })
         try:
             self._cache_path.parent.mkdir(parents=True, exist_ok=True)
             tmp = self._cache_path.with_name(f".{self._cache_path.name}.{os.getpid()}.tmp")
-            tmp.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
+            encoded = json.dumps(payload, separators=(",", ":"))
+            tmp.write_text(encoded, encoding="utf-8")
             os.replace(tmp, self._cache_path)
             self._cache_rewrite_needed = False
             stats["cache_saved"] = True
+            stats["cache_rows_written"] = len(self._claude_files) + len(self._codex_files)
+            stats["cache_payload_bytes"] = len(encoded)
         except OSError:
             pass
 
@@ -1749,7 +1782,7 @@ def main() -> int:
     ap.add_argument("--no-cache", action="store_true",
                     help="Disable the persistent incremental file-summary cache.")
     ap.add_argument("--cache-path", type=Path, default=None,
-                    help="Override path for the persistent incremental cache.")
+                    help="Cache file (.sqlite3 for per-file updates, other names for legacy JSON).")
     args = ap.parse_args()
 
     cache_path = None if args.no_cache else (args.cache_path or DEFAULT_CACHE_PATH)
